@@ -1,0 +1,28 @@
+services:
+  sqlserver:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_SA_PASSWORD: "${SA_PASSWORD:-Roomverse!Strong2026}"
+    ports:
+      - "1433:1433"
+    volumes:
+      - sql_data:/var/opt/mssql
+      - ./database:/scripts:ro
+
+  roomverse:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      - sqlserver
+    environment:
+      ConnectionStrings__RoomverseDb: "Server=sqlserver;Database=RoomverseDb;User Id=sa;Password=${SA_PASSWORD:-Roomverse!Strong2026};TrustServerCertificate=True;MultipleActiveResultSets=True;"
+      Roomverse__AllowedOrigins__0: "http://localhost:8080"
+      Roomverse__Ice__TurnUrl: "${TURN_URL:-}"
+      Roomverse__Ice__TurnSharedSecret: "${TURN_SHARED_SECRET:-}"
+    ports:
+      - "8080:8080"
+
+volumes:
+  sql_data:

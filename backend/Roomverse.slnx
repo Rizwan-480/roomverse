@@ -1,0 +1,7 @@
+<Solution>
+  <Project Path="Roomverse.Api/Roomverse.Api.csproj" />
+  <Project Path="Roomverse.Core/Roomverse.Core.csproj" />
+  <Project Path="Roomverse.Data/Roomverse.Data.csproj" />
+  <Project Path="Roomverse.Games/Roomverse.Games.csproj" />
+  <Project Path="Roomverse.Tests/Roomverse.Tests.csproj" />
+</Solution>

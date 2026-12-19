@@ -1,0 +1,34 @@
+{
+  "version": 2,
+  "dgSpecHash": "HOQiR8iNUPw=",
+  "success": true,
+  "projectFilePath": "C:\\Users\\shaik\\Downloads\\AntigravityProjects\\Roomverse\\backend\\Roomverse.Data\\Roomverse.Data.csproj",
+  "expectedPackageFiles": [
+    "C:\\Users\\shaik\\.nuget\\packages\\microsoft.bcl.cryptography\\10.0.15\\microsoft.bcl.cryptography.10.0.15.nupkg.sha512",
+    "C:\\Users\\shaik\\.nuget\\packages\\microsoft.data.sqlclient\\8.0.0\\microsoft.data.sqlclient.8.0.0.nupkg.sha512",
+    "C:\\Users\\shaik\\.nuget\\packages\\microsoft.data.sqlclient.extensions.abstractions\\8.0.0\\microsoft.data.sqlclient.extensions.abstractions.8.0.0.nupkg.sha512",
+    "C:\\Users\\shaik\\.nuget\\packages\\microsoft.data.sqlclient.internal.logging\\8.0.0\\microsoft.data.sqlclient.internal.logging.8.0.0.nupkg.sha512",
+    "C:\\Users\\shaik\\.nuget\\packages\\microsoft.data.sqlclient.sni.runtime\\8.0.0\\microsoft.data.sqlclient.sni.runtime.8.0.0.nupkg.sha512",
+    "C:\\Users\\shaik\\.nuget\\packages\\microsoft.extensions.caching.memory\\10.0.15\\microsoft.extensions.caching.memory.10.0.15.nupkg.sha512",
+    "C:\\Users\\shaik\\.nuget\\packages\\microsoft.sqlserver.server\\1.0.0\\microsoft.sqlserver.server.1.0.0.nupkg.sha512",
+    "C:\\Users\\shaik\\.nuget\\packages\\system.configuration.configurationmanager\\10.0.15\\system.configuration.configurationmanager.10.0.15.nupkg.sha512",
+    "C:\\Users\\shaik\\.nuget\\packages\\system.diagnostics.eventlog\\10.0.15\\system.diagnostics.eventlog.10.0.15.nupkg.sha512",
+    "C:\\Users\\shaik\\.nuget\\packages\\system.security.cryptography.pkcs\\10.0.15\\system.security.cryptography.pkcs.10.0.15.nupkg.sha512",
+    "C:\\Users\\shaik\\.nuget\\packages\\system.security.cryptography.protecteddata\\10.0.15\\system.security.cryptography.protecteddata.10.0.15.nupkg.sha512",
+    "C:\\Users\\shaik\\.nuget\\packages\\system.threading.ratelimiting\\10.0.15\\system.threading.ratelimiting.10.0.15.nupkg.sha512"
+  ],
+  "logs": [
+    {
+      "code": "NU1903",
+      "level": "Warning",
+      "message": "Package 'Microsoft.Bcl.Cryptography' 10.0.15 has a known high severity vulnerability, https://github.com/advisories/GHSA-jhxf-6qff-p2jg",
+      "projectPath": "C:\\Users\\shaik\\Downloads\\AntigravityProjects\\Roomverse\\backend\\Roomverse.Data\\Roomverse.Data.csproj",
+      "warningLevel": 1,
+      "filePath": "C:\\Users\\shaik\\Downloads\\AntigravityProjects\\Roomverse\\backend\\Roomverse.Data\\Roomverse.Data.csproj",
+      "libraryId": "Microsoft.Bcl.Cryptography",
+      "targetGraphs": [
+        "net11.0"
+      ]
+    }
+  ]
+}

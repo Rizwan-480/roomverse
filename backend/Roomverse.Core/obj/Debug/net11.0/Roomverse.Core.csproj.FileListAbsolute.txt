@@ -1,0 +1,12 @@
+C:\Users\shaik\Downloads\AntigravityProjects\Roomverse\backend\Roomverse.Core\bin\Debug\net11.0\Roomverse.Core.deps.json
+C:\Users\shaik\Downloads\AntigravityProjects\Roomverse\backend\Roomverse.Core\bin\Debug\net11.0\Roomverse.Core.dll
+C:\Users\shaik\Downloads\AntigravityProjects\Roomverse\backend\Roomverse.Core\bin\Debug\net11.0\Roomverse.Core.pdb
+C:\Users\shaik\Downloads\AntigravityProjects\Roomverse\backend\Roomverse.Core\obj\Debug\net11.0\Roomverse.Core.GeneratedMSBuildEditorConfig.editorconfig
+C:\Users\shaik\Downloads\AntigravityProjects\Roomverse\backend\Roomverse.Core\obj\Debug\net11.0\Roomverse.Core.AssemblyInfoInputs.cache
+C:\Users\shaik\Downloads\AntigravityProjects\Roomverse\backend\Roomverse.Core\obj\Debug\net11.0\Roomverse.Core.AssemblyInfo.cs
+C:\Users\shaik\Downloads\AntigravityProjects\Roomverse\backend\Roomverse.Core\obj\Debug\net11.0\Roomverse.Core.csproj.CoreCompileInputs.cache
+C:\Users\shaik\Downloads\AntigravityProjects\Roomverse\backend\Roomverse.Core\obj\Debug\net11.0\Roomverse.Core.dll
+C:\Users\shaik\Downloads\AntigravityProjects\Roomverse\backend\Roomverse.Core\obj\Debug\net11.0\refint\Roomverse.Core.dll
+C:\Users\shaik\Downloads\AntigravityProjects\Roomverse\backend\Roomverse.Core\obj\Debug\net11.0\Roomverse.Core.pdb
+C:\Users\shaik\Downloads\AntigravityProjects\Roomverse\backend\Roomverse.Core\obj\Debug\net11.0\ref\Roomverse.Core.dll
+C:\Users\shaik\Downloads\AntigravityProjects\Roomverse\backend\Roomverse.Core\obj\Debug\net11.0\Roomvers.646790F9.Up2Date

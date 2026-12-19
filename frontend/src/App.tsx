@@ -1,0 +1,773 @@
+import { useEffect, useRef, useState } from 'react';
+import { HubConnectionBuilder, LogLevel, type HubConnection } from '@microsoft/signalr';
+import {
+  Copy,
+  Check,
+  Film,
+  Gamepad2,
+  Sparkles,
+  Lock,
+  Unlock,
+  Volume2,
+  VolumeX,
+  Video,
+  VideoOff,
+  Mic,
+  MicOff,
+  LogOut,
+  Power,
+  Music,
+  Heart,
+  MessageSquare,
+  ListMusic,
+  BarChart3,
+  Users,
+  Layers,
+} from 'lucide-react';
+import { fetchIceConfig, getHubUrl, reconnectSession } from './api/client';
+import { soundEngine } from './audio/soundEngine';
+import { BrandMark } from './components/BrandLogo';
+import { ChatSidebar } from './components/ChatSidebar';
+import { GameArcade } from './components/GameArcade';
+import { IconGlyph } from './components/IconGlyph';
+import { LandingPage } from './components/LandingPage';
+import { SplashScreen } from './components/SplashScreen';
+import { TheatreView } from './components/TheatreView';
+import { VideoCallDock } from './components/VideoCallDock';
+import { WhiteboardPanel } from './components/WhiteboardPanel';
+import { detectDeviceCapabilities } from './utils/capabilities';
+import type {
+  ChatMessage,
+  DrawStroke,
+  GameKey,
+  MemoryState,
+  Participant,
+  PartyState,
+  PlaylistItem,
+  Poll,
+  PrismaState,
+  ReactionOverlayItem,
+  RoomMode,
+  RoomSummary,
+  RoomTheme,
+  SessionResponse,
+  TicTacToeState,
+} from './types/roomverse';
+
+const SESSION_KEY = 'roomverse_session_token';
+const THEME_OPTIONS: { key: RoomTheme; label: string }[] = [
+  { key: 'cinema', label: 'Cinema' },
+  { key: 'cozy', label: 'Cozy' },
+  { key: 'neon', label: 'Neon' },
+  { key: 'rainy', label: 'Rainy' },
+  { key: 'space', label: 'Space' },
+];
+
+const DATE_NIGHT_PROMPTS = [
+  'Share your favorite memory together in three words.',
+  'Pick a movie snack combo that defines tonight.',
+  'Name a destination you want to visit together next year.',
+  'Queue up one song that always lifts your mood.',
+  'Write a sealed Surprise Note in chat to open later.',
+];
+
+export default function App() {
+  const capabilitiesRef = useRef(detectDeviceCapabilities());
+  const capabilities = capabilitiesRef.current;
+
+  const [booting, setBooting] = useState(true);
+  const [theme, setTheme] = useState<RoomTheme>('cinema');
+  const [sessionToken, setSessionToken] = useState<string | null>(null);
+  const [room, setRoom] = useState<RoomSummary | null>(null);
+  const [me, setMe] = useState<Participant | null>(null);
+  const [participants, setParticipants] = useState<Participant[]>([]);
+  const [pendingParticipants, setPendingParticipants] = useState<Participant[]>([]);
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [playlist, setPlaylist] = useState<PlaylistItem[]>([]);
+  const [polls, setPolls] = useState<Poll[]>([]);
+  const [strokes, setStrokes] = useState<DrawStroke[]>([]);
+  const [gameState, setGameState] = useState<PrismaState | TicTacToeState | MemoryState | PartyState | null>(null);
+  const [typingUsers, setTypingUsers] = useState<string[]>([]);
+  const [overlays, setOverlays] = useState<ReactionOverlayItem[]>([]);
+  const [toast, setToast] = useState<string | null>(null);
+  const [copiedInvite, setCopiedInvite] = useState(false);
+  const [ambientOn, setAmbientOn] = useState(false);
+  const [sfxOn, setSfxOn] = useState(true);
+  const [hostReconnectNotice, setHostReconnectNotice] = useState<string | null>(null);
+  const [datePromptIdx, setDatePromptIdx] = useState(0);
+
+  // Mobile-optimized navigation state
+  const [sidebarTab, setSidebarTab] = useState<'chat' | 'playlist' | 'polls' | 'people'>('chat');
+  const [mobileView, setMobileView] = useState<'stage' | 'sidebar'>('stage');
+
+  // Media / WebRTC state (auto-tuned from device/network capabilities!)
+  const [qualityPreset, setQualityPreset] = useState<'1080p' | '720p' | '480p'>(capabilities.recommendedQuality);
+  const [localScreenStream, setLocalScreenStream] = useState<MediaStream | null>(null);
+  const [remoteScreenStream, setRemoteScreenStream] = useState<MediaStream | null>(null);
+  const [localCamStream, setLocalCamStream] = useState<MediaStream | null>(null);
+  const [camEnabled, setCamEnabled] = useState(false);
+  const [micEnabled, setMicEnabled] = useState(false);
+  const [remoteCamStreams, setRemoteCamStreams] = useState<Record<string, MediaStream>>({});
+
+  const hubRef = useRef<HubConnection | null>(null);
+  const iceRef = useRef<RTCIceServer[]>([{ urls: 'stun:stun.l.google.com:19302' }]);
+  const screenPeersRef = useRef<Map<string, RTCPeerConnection>>(new Map());
+  const callPeersRef = useRef<Map<string, RTCPeerConnection>>(new Map());
+  const localScreenRef = useRef<MediaStream | null>(null);
+  const localCamRef = useRef<MediaStream | null>(null);
+  const participantsRef = useRef<Participant[]>([]);
+  const meRef = useRef<Participant | null>(null);
+
+  participantsRef.current = participants;
+  meRef.current = me;
+  localScreenRef.current = localScreenStream;
+  localCamRef.current = localCamStream;
+
+  function showToast(msg: string) {
+    setToast(msg);
+    setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 4200);
+  }
+
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme);
+    if (ambientOn) soundEngine.setAmbient(true, theme);
+  }, [theme, ambientOn]);
+
+  // Keyboard shortcut: press "m" outside inputs to mute/unmute microphone
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      const target = e.target as HTMLElement | null;
+      if (!target || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return;
+      if (e.key.toLowerCase() === 'm' && room && capabilities.canUserMedia) {
+        void toggleCameraOrMic('mic');
+      }
+    }
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  });
+
+  // Boot sequence: fetch ICE config + attempt session restore with splash screen
+  useEffect(() => {
+    let active = true;
+    const minSplash = new Promise((res) => setTimeout(res, 550));
+    const icePromise = fetchIceConfig()
+      .then((cfg) => {
+        iceRef.current = cfg.iceServers.map((s) => ({
+          urls: s.urls,
+          username: s.username,
+          credential: s.credential,
+        }));
+      })
+      .catch(() => { /* keep default Google STUN */ });
+
+    const saved = sessionStorage.getItem(SESSION_KEY);
+    const restorePromise = saved
+      ? reconnectSession(saved).then((res) => { if (active) applySession(res); }).catch(() => sessionStorage.removeItem(SESSION_KEY))
+      : Promise.resolve();
+
+    void Promise.all([minSplash, icePromise, restorePromise]).finally(() => {
+      if (active) setBooting(false);
+    });
+    return () => { active = false; };
+  }, []);
+
+  function applySession(res: SessionResponse) {
+    sessionStorage.setItem(SESSION_KEY, res.sessionToken);
+    setSessionToken(res.sessionToken);
+    setRoom(res.room);
+    setTheme(res.room.theme);
+    setMe(res.participant);
+    setParticipants(res.participants);
+    setPendingParticipants(res.pendingParticipants);
+    setMessages(res.recentMessages);
+    setPlaylist(res.playlist);
+    setPolls(res.polls);
+  }
+
+  function cleanupAllMedia() {
+    localScreenRef.current?.getTracks().forEach((t) => t.stop());
+    localCamRef.current?.getTracks().forEach((t) => t.stop());
+    screenPeersRef.current.forEach((pc) => pc.close());
+    callPeersRef.current.forEach((pc) => pc.close());
+    screenPeersRef.current.clear();
+    callPeersRef.current.clear();
+    setLocalScreenStream(null);
+    setRemoteScreenStream(null);
+    setLocalCamStream(null);
+    setRemoteCamStreams({});
+    setCamEnabled(false);
+    setMicEnabled(false);
+  }
+
+  function resetToLanding(reason?: string) {
+    cleanupAllMedia();
+    void hubRef.current?.stop();
+    hubRef.current = null;
+    sessionStorage.removeItem(SESSION_KEY);
+    setSessionToken(null);
+    setRoom(null);
+    setMe(null);
+    setGameState(null);
+    setStrokes([]);
+    setHostReconnectNotice(null);
+    if (reason) showToast(reason);
+  }
+
+  useEffect(() => {
+    if (!sessionToken || !room) return;
+
+    const conn = new HubConnectionBuilder()
+      .withUrl(getHubUrl(), { withCredentials: true })
+      .withAutomaticReconnect([0, 1500, 3000, 5000, 10000])
+      .configureLogging(LogLevel.Warning)
+      .build();
+
+    conn.on('AuthFailed', (err: string) => resetToLanding(err));
+    conn.on('ActionError', (err: string) => showToast(err));
+
+    conn.on('ParticipantsUpdated', (data: { approved: Participant[]; pending: Participant[] }) => {
+      setParticipants(data.approved);
+      setPendingParticipants(data.pending);
+      const updatedSelf = data.approved.find((p) => p.participantId === meRef.current?.participantId);
+      if (updatedSelf) setMe(updatedSelf);
+    });
+
+    conn.on('ApprovedFromWaitingRoom', async () => {
+      showToast('The host approved your request. Welcome to the room.');
+      const res = await reconnectSession(sessionToken);
+      applySession(res);
+    });
+
+    conn.on('RemovedFromRoom', (data: { action: string }) => resetToLanding(`You were ${data.action.toLowerCase()} from the room.`));
+    conn.on('RoomEnded', (data: { reason?: string }) => resetToLanding(data.reason || 'Room ended.'));
+
+    conn.on('HostDisconnected', (data: { graceSeconds: number }) => {
+      setHostReconnectNotice(`Host disconnected — waiting up to ${data.graceSeconds}s for reconnection.`);
+    });
+
+    conn.on('HostReconnected', () => {
+      setHostReconnectNotice(null);
+      showToast('Host reconnected.');
+    });
+
+    conn.on('ThemeChanged', (nextTheme: RoomTheme) => {
+      setTheme(nextTheme);
+      setRoom((r) => (r ? { ...r, theme: nextTheme } : r));
+    });
+
+    conn.on('RoomModeChanged', (data: { mode: RoomMode; gameType?: GameKey }) => {
+      setRoom((r) => (r ? { ...r, currentMode: data.mode, activeGameType: data.gameType ?? r.activeGameType } : r));
+      setMobileView('stage');
+      if (data.mode === 'Theatre') showToast('Switching everyone to the Theatre.');
+      if (data.mode === 'Game') showToast('Moving everyone into the game session.');
+    });
+
+    conn.on('RoomLockChanged', (isLocked: boolean) => setRoom((r) => (r ? { ...r, isLocked } : r)));
+    conn.on('ScreenShareStarted', () => setRoom((r) => (r ? { ...r, isScreenSharing: true, currentMode: 'Theatre' } : r)));
+    conn.on('ScreenShareStopped', () => {
+      setRoom((r) => (r ? { ...r, isScreenSharing: false } : r));
+      screenPeersRef.current.forEach((pc) => pc.close());
+      screenPeersRef.current.clear();
+      setRemoteScreenStream(null);
+    });
+
+    conn.on('HostMuteStateChanged', (data: { isMutedByHost: boolean; canUnmute: boolean }) => {
+      setMe((prev) => (prev ? { ...prev, isMutedByHost: data.isMutedByHost, canUnmute: data.canUnmute } : prev));
+      if (data.isMutedByHost) {
+        localCamRef.current?.getAudioTracks().forEach((t) => { t.enabled = false; });
+        setMicEnabled(false);
+        showToast('The host muted your microphone.');
+      } else {
+        showToast('The host permitted you to unmute.');
+      }
+    });
+
+    conn.on('ChatMessageReceived', (msg: ChatMessage) => {
+      setMessages((prev) => [...prev, msg]);
+      if (msg.participantId !== meRef.current?.participantId) soundEngine.playPop();
+    });
+
+    conn.on('MessageReactionsUpdated', (data: { messageId: string; reactions: Record<string, string[]> }) => {
+      setMessages((prev) => prev.map((m) => (m.messageId === data.messageId ? { ...m, reactions: data.reactions } : m)));
+    });
+
+    conn.on('SurpriseRevealed', (data: { messageId: string }) => {
+      setMessages((prev) => prev.map((m) => (m.messageId === data.messageId ? { ...m, isRevealed: true } : m)));
+      soundEngine.playWinFanfare();
+    });
+
+    conn.on('ReactionOverlay', (item: ReactionOverlayItem) => {
+      setOverlays((prev) => [...prev, item]);
+      soundEngine.playPop();
+      setTimeout(() => setOverlays((prev) => prev.filter((o) => o.id !== item.id)), 2700);
+    });
+
+    conn.on('UserTyping', (data: { displayName: string; isTyping: boolean }) => {
+      setTypingUsers((prev) =>
+        data.isTyping
+          ? prev.includes(data.displayName) ? prev : [...prev, data.displayName]
+          : prev.filter((u) => u !== data.displayName)
+      );
+    });
+
+    conn.on('WhiteboardSynced', (list: DrawStroke[]) => setStrokes(list));
+    conn.on('WhiteboardStrokeAdded', (stroke: DrawStroke) => setStrokes((prev) => [...prev, stroke]));
+    conn.on('WhiteboardCleared', () => setStrokes([]));
+    conn.on('PlaylistUpdated', (list: PlaylistItem[]) => setPlaylist(list));
+    conn.on('PollsUpdated', (list: Poll[]) => setPolls(list));
+
+    conn.on('GameStateUpdated', (state: PrismaState | TicTacToeState | MemoryState | PartyState) => {
+      setGameState(state);
+      soundEngine.playCard();
+      if ('phase' in state && state.phase === 'RoundOver') soundEngine.playWinFanfare();
+      if ('winnerName' in state && state.winnerName && state.gameType === 'tictactoe') soundEngine.playWinFanfare();
+    });
+
+    conn.on('PeerJoined', async (data: { participantId: string }) => {
+      if (meRef.current?.isHost && localScreenRef.current) {
+        await createAndSendOffer(conn, data.participantId, localScreenRef.current, 'screen');
+      }
+      if (localCamRef.current) {
+        await createAndSendOffer(conn, data.participantId, localCamRef.current, 'call');
+      }
+    });
+
+    conn.on('PeerLeft', (data: { participantId: string }) => {
+      screenPeersRef.current.get(data.participantId)?.close();
+      screenPeersRef.current.delete(data.participantId);
+      callPeersRef.current.get(data.participantId)?.close();
+      callPeersRef.current.delete(data.participantId);
+      setRemoteCamStreams((prev) => {
+        const copy = { ...prev };
+        delete copy[data.participantId];
+        return copy;
+      });
+    });
+
+    conn.on('ReceiveRtcSignal', async (sig: { fromParticipantId: string; signalType: string; payloadJson: string; channel: 'screen' | 'call' }) => {
+      const map = sig.channel === 'screen' ? screenPeersRef.current : callPeersRef.current;
+      let pc = map.get(sig.fromParticipantId);
+      if (!pc) {
+        pc = buildPeerConnection(conn, sig.fromParticipantId, sig.channel);
+        map.set(sig.fromParticipantId, pc);
+      }
+
+      const payload = JSON.parse(sig.payloadJson);
+      if (sig.signalType === 'offer') {
+        await pc.setRemoteDescription(new RTCSessionDescription(payload));
+        if (sig.channel === 'call' && localCamRef.current) {
+          localCamRef.current.getTracks().forEach((track) => {
+            if (!pc!.getSenders().some((s) => s.track === track)) pc!.addTrack(track, localCamRef.current!);
+          });
+        }
+        const answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+        await conn.invoke('SendRtcSignal', sig.fromParticipantId, 'answer', JSON.stringify(answer), sig.channel);
+      } else if (sig.signalType === 'answer') {
+        await pc.setRemoteDescription(new RTCSessionDescription(payload));
+      } else if (sig.signalType === 'ice' && payload) {
+        try { await pc.addIceCandidate(new RTCIceCandidate(payload)); } catch { /* ignore late ICE */ }
+      }
+    });
+
+    conn.onreconnected(() => void conn.invoke('AuthenticateAndJoin', sessionToken));
+
+    hubRef.current = conn;
+    void conn.start()
+      .then(() => conn.invoke('AuthenticateAndJoin', sessionToken))
+      .catch(() => showToast('Unable to connect to live server. Retrying.'));
+
+    return () => { void conn.stop(); };
+  }, [sessionToken, room?.roomId]);
+
+  function buildPeerConnection(conn: HubConnection, peerId: string, channel: 'screen' | 'call'): RTCPeerConnection {
+    const pc = new RTCPeerConnection({ iceServers: iceRef.current });
+    pc.onicecandidate = (e) => {
+      if (e.candidate) void conn.invoke('SendRtcSignal', peerId, 'ice', JSON.stringify(e.candidate), channel);
+    };
+    pc.ontrack = (e) => {
+      const [stream] = e.streams;
+      if (!stream) return;
+      if (channel === 'screen') setRemoteScreenStream(stream);
+      else setRemoteCamStreams((prev) => ({ ...prev, [peerId]: stream }));
+    };
+    return pc;
+  }
+
+  async function createAndSendOffer(conn: HubConnection, peerId: string, stream: MediaStream, channel: 'screen' | 'call') {
+    const map = channel === 'screen' ? screenPeersRef.current : callPeersRef.current;
+    map.get(peerId)?.close();
+    const pc = buildPeerConnection(conn, peerId, channel);
+    map.set(peerId, pc);
+    stream.getTracks().forEach((track) => pc.addTrack(track, stream));
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    await conn.invoke('SendRtcSignal', peerId, 'offer', JSON.stringify(offer), channel);
+  }
+
+  async function startScreenShare() {
+    if (!hubRef.current || !me?.isHost || !capabilities.canScreenShare) return;
+    try {
+      const heightMap = { '1080p': 1080, '720p': 720, '480p': 480 };
+      const stream = await navigator.mediaDevices.getDisplayMedia({
+        video: { height: { ideal: heightMap[qualityPreset] }, frameRate: { ideal: capabilities.isLowEndDevice ? 24 : 30 } },
+        audio: true,
+      });
+      setLocalScreenStream(stream);
+      stream.getVideoTracks()[0]?.addEventListener('ended', () => void stopScreenShare());
+      await hubRef.current.invoke('StartScreenShare');
+      for (const p of participantsRef.current) {
+        if (p.participantId !== me.participantId) {
+          await createAndSendOffer(hubRef.current, p.participantId, stream, 'screen');
+        }
+      }
+    } catch {
+      showToast('Screen share cancelled or permission denied.');
+    }
+  }
+
+  async function stopScreenShare() {
+    localScreenRef.current?.getTracks().forEach((t) => t.stop());
+    setLocalScreenStream(null);
+    screenPeersRef.current.forEach((pc) => pc.close());
+    screenPeersRef.current.clear();
+    await hubRef.current?.invoke('StopScreenShare');
+  }
+
+  async function toggleCameraOrMic(kind: 'cam' | 'mic') {
+    if (!hubRef.current || !me || !capabilities.canUserMedia) return;
+    if (kind === 'mic' && me.isMutedByHost && !me.canUnmute) {
+      showToast('The host has muted your microphone.');
+      return;
+    }
+    let stream = localCamRef.current;
+    if (!stream) {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+          video: { width: { ideal: capabilities.isLowEndDevice ? 320 : 480 }, height: { ideal: capabilities.isLowEndDevice ? 240 : 360 } },
+        });
+        setLocalCamStream(stream);
+        setCamEnabled(kind === 'cam');
+        setMicEnabled(kind === 'mic');
+        stream.getVideoTracks().forEach((t) => { t.enabled = kind === 'cam'; });
+        stream.getAudioTracks().forEach((t) => { t.enabled = kind === 'mic'; });
+        for (const p of participantsRef.current) {
+          if (p.participantId !== me.participantId) {
+            await createAndSendOffer(hubRef.current, p.participantId, stream, 'call');
+          }
+        }
+        return;
+      } catch {
+        showToast('Camera or microphone permission denied.');
+        return;
+      }
+    }
+    if (kind === 'cam') {
+      const next = !camEnabled;
+      stream.getVideoTracks().forEach((t) => { t.enabled = next; });
+      setCamEnabled(next);
+    } else {
+      const next = !micEnabled;
+      stream.getAudioTracks().forEach((t) => { t.enabled = next; });
+      setMicEnabled(next);
+    }
+  }
+
+  function copyInviteLink() {
+    if (!room) return;
+    const url = `${window.location.origin}/?invite=${encodeURIComponent(room.inviteToken)}`;
+    void navigator.clipboard.writeText(url);
+    setCopiedInvite(true);
+    setTimeout(() => setCopiedInvite(false), 2000);
+    showToast('Invite link copied.');
+  }
+
+  if (booting) {
+    return <SplashScreen />;
+  }
+
+  if (!room || !me) {
+    return (
+      <>
+        <div className="ambient-overlay" />
+        <LandingPage onSessionReady={applySession} theme={theme} onThemePreview={setTheme} />
+      </>
+    );
+  }
+
+  if (me.status === 'Pending') {
+    return (
+      <div style={{ minHeight: '100dvh', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 20 }}>
+        <div className="surface-card animate-in" style={{ padding: 36, maxWidth: 440, textAlign: 'center', display: 'flex', flexDirection: 'column', gap: 14 }}>
+          <BrandMark size={52} />
+          <h2 style={{ fontSize: '1.65rem' }}>Waiting for Host</h2>
+          <p style={{ color: 'var(--text-secondary)', fontSize: '0.92rem' }}>
+            You are in the waiting room for <strong>{room.roomName}</strong>. The host will admit you shortly.
+          </p>
+          <button type="button" className="btn btn-danger" onClick={() => resetToLanding()}>Leave Waiting Room</button>
+        </div>
+      </div>
+    );
+  }
+
+  const hub = hubRef.current;
+
+  return (
+    <div className="room-shell">
+      <div className="ambient-overlay" />
+
+      <header className="room-topbar">
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+          <BrandMark size={32} />
+          <div style={{ minWidth: 0 }}>
+            <div className="font-display" style={{ fontWeight: 700, fontSize: '1.02rem', lineHeight: 1.1, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+              {room.roomName}
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 2 }}>
+              <span className="font-mono" style={{ fontSize: '0.7rem', color: 'var(--text-muted)' }}>{room.roomCode}</span>
+              <button type="button" onClick={copyInviteLink} className="pill" style={{ cursor: 'pointer', padding: '1px 8px', fontSize: '0.68rem' }}>
+                {copiedInvite ? <Check size={11} /> : <Copy size={11} />} {copiedInvite ? 'Copied' : 'Invite'}
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+          <button type="button" className={`btn btn-sm ${room.currentMode === 'Lounge' ? 'btn-primary' : ''}`} disabled={!me.isHost && room.currentMode !== 'Lounge'} onClick={() => { if (me.isHost) void hub?.invoke('SetRoomMode', 'Lounge'); setMobileView('stage'); }}>
+            <Sparkles size={14} /> Lounge
+          </button>
+          <button type="button" className={`btn btn-sm ${room.currentMode === 'Theatre' ? 'btn-primary' : ''}`} disabled={!me.isHost && room.currentMode !== 'Theatre'} onClick={() => { if (me.isHost) void hub?.invoke('SetRoomMode', 'Theatre'); setMobileView('stage'); }}>
+            <Film size={14} /> Theatre
+          </button>
+          <button type="button" className={`btn btn-sm ${room.currentMode === 'Game' ? 'btn-primary' : ''}`} disabled={!me.isHost && room.currentMode !== 'Game'} onClick={() => { if (me.isHost) void hub?.invoke('SetRoomMode', 'Game'); setMobileView('stage'); }}>
+            <Gamepad2 size={14} /> Games
+          </button>
+        </div>
+
+        <div style={{ display: 'flex', gap: 5, alignItems: 'center', flexWrap: 'wrap' }}>
+          {capabilities.canUserMedia && (
+            <>
+              <button type="button" className={`btn btn-sm ${micEnabled ? 'btn-primary' : ''}`} onClick={() => void toggleCameraOrMic('mic')} title="Toggle Microphone (M)" aria-label="Toggle Microphone">
+                {micEnabled ? <Mic size={14} /> : <MicOff size={14} />}
+              </button>
+              <button type="button" className={`btn btn-sm ${camEnabled ? 'btn-primary' : ''}`} onClick={() => void toggleCameraOrMic('cam')} title="Toggle Camera" aria-label="Toggle Camera">
+                {camEnabled ? <Video size={14} /> : <VideoOff size={14} />}
+              </button>
+            </>
+          )}
+          <button type="button" className={`btn btn-sm ${ambientOn ? 'btn-primary' : ''}`} onClick={() => { const n = !ambientOn; setAmbientOn(n); soundEngine.setAmbient(n, theme); }} title="Ambient Soundscape" aria-label="Toggle Ambient Sound">
+            <Music size={14} />
+          </button>
+          <button type="button" className="btn btn-sm" onClick={() => { const n = !sfxOn; setSfxOn(n); soundEngine.setSfxEnabled(n); }} title="Sound Effects" aria-label="Toggle Sound Effects">
+            {sfxOn ? <Volume2 size={14} /> : <VolumeX size={14} />}
+          </button>
+          {me.isHost && (
+            <button type="button" className={`btn btn-sm ${room.isLocked ? 'btn-danger' : ''}`} onClick={() => void hub?.invoke('SetRoomLock', !room.isLocked)} title={room.isLocked ? 'Unlock room' : 'Lock room'} aria-label="Toggle Room Lock">
+              {room.isLocked ? <Lock size={14} /> : <Unlock size={14} />}
+            </button>
+          )}
+          <button
+            type="button"
+            className="btn btn-sm btn-danger"
+            onClick={() => {
+              const method = me.isHost ? 'EndRoom' : 'LeaveRoom';
+              const activeHub = hubRef.current;
+              if (activeHub) {
+                void activeHub.invoke(method).catch(() => { /* connection closing */ }).finally(() => resetToLanding());
+              } else {
+                resetToLanding();
+              }
+            }}
+          >
+            {me.isHost ? <Power size={14} /> : <LogOut size={14} />} {me.isHost ? 'End' : 'Leave'}
+          </button>
+        </div>
+      </header>
+
+      {/* Dedicated Video Call Dock — always accessible across Lounge, Theatre, Chat, and Games */}
+      <VideoCallDock
+        participants={participants}
+        myParticipant={me}
+        localCamStream={localCamStream}
+        remoteCamStreams={remoteCamStreams}
+        camEnabled={camEnabled}
+        micEnabled={micEnabled}
+        canUserMedia={capabilities.canUserMedia}
+        canFullscreen={capabilities.canFullscreen}
+        onToggleCam={() => void toggleCameraOrMic('cam')}
+        onToggleMic={() => void toggleCameraOrMic('mic')}
+      />
+
+      <main className="room-main-grid" data-mobile-view={mobileView}>
+        <section className="stage-scroll">
+          {hostReconnectNotice && (
+            <div className="surface-soft" style={{ padding: '10px 14px', borderColor: 'var(--accent)', color: 'var(--accent)', fontSize: '0.88rem' }}>
+              {hostReconnectNotice}
+            </div>
+          )}
+
+          {room.currentMode === 'Theatre' && (
+            <TheatreView
+              isHost={me.isHost}
+              isScreenSharing={room.isScreenSharing}
+              localScreenStream={localScreenStream}
+              remoteScreenStream={remoteScreenStream}
+              viewerCount={participants.length}
+              qualityPreset={qualityPreset}
+              capabilities={capabilities}
+              onQualityChange={setQualityPreset}
+              onStartShare={() => void startScreenShare()}
+              onStopShare={() => void stopScreenShare()}
+            />
+          )}
+
+          {room.currentMode === 'Game' && (
+            <GameArcade
+              isHost={me.isHost}
+              myId={me.participantId}
+              gameState={gameState}
+              strokes={strokes}
+              onLaunchGame={(k) => void hub?.invoke('LaunchGame', k)}
+              onGameAction={(a, pA, pB) => void hub?.invoke('GameAction', a, pA ?? null, pB ?? null)}
+              onAddStroke={(s) => {
+                setStrokes((prev) => [...prev, s]);
+                void hub?.invoke('AddWhiteboardStroke', s);
+              }}
+              onClearBoard={() => void hub?.invoke('ClearWhiteboard')}
+              onUndoBoard={() => void hub?.invoke('UndoWhiteboard')}
+            />
+          )}
+
+          {room.currentMode === 'Lounge' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+              <div className="surface-card animate-in" style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 14 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+                  <div>
+                    <h2 style={{ fontSize: '1.5rem' }}>Social Lounge</h2>
+                    <p style={{ color: 'var(--text-secondary)', fontSize: '0.86rem', marginTop: 3 }}>
+                      Different places. One universe. Sketch together, swap songs, or launch Theatre or Games.
+                    </p>
+                  </div>
+                  <span className="pill pill-accent">{participants.length} online</span>
+                </div>
+
+                {me.isHost && (
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                    {THEME_OPTIONS.map((t) => (
+                      <button key={t.key} type="button" className={`btn btn-sm ${theme === t.key ? 'btn-primary' : ''}`} onClick={() => void hub?.invoke('SetTheme', t.key)}>
+                        <IconGlyph name={t.key} size={13} /> {t.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                <div className="surface-soft" style={{ padding: 14, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                    <Heart size={18} color="var(--accent)" />
+                    <div>
+                      <div style={{ fontSize: '0.72rem', color: 'var(--accent)', fontWeight: 600, letterSpacing: '0.04em' }}>DATE-NIGHT SPARK</div>
+                      <div style={{ fontSize: '0.9rem' }}>{DATE_NIGHT_PROMPTS[datePromptIdx % DATE_NIGHT_PROMPTS.length]}</div>
+                    </div>
+                  </div>
+                  <button type="button" className="btn btn-sm" onClick={() => setDatePromptIdx((i) => i + 1)}>New Prompt</button>
+                </div>
+              </div>
+
+              <WhiteboardPanel
+                strokes={strokes}
+                onAddStroke={(s) => {
+                  setStrokes((prev) => [...prev, s]);
+                  void hub?.invoke('AddWhiteboardStroke', s);
+                }}
+                onClear={() => void hub?.invoke('ClearWhiteboard')}
+                onUndo={() => void hub?.invoke('UndoWhiteboard')}
+              />
+            </div>
+          )}
+        </section>
+
+        <ChatSidebar
+          myId={me.participantId}
+          isHost={me.isHost}
+          messages={messages}
+          participants={participants}
+          pendingParticipants={pendingParticipants}
+          playlist={playlist}
+          polls={polls}
+          typingUsers={typingUsers}
+          activeTab={sidebarTab}
+          onTabChange={setSidebarTab}
+          onSendChat={(content, type, mediaRef, replyId, replySnippet) =>
+            void hub?.invoke('SendChatMessage', content, type ?? 'Text', mediaRef ?? null, replyId ?? null, replySnippet ?? null)
+          }
+          onTyping={(t) => void hub?.invoke('SendTyping', t)}
+          onToggleReaction={(id, em) => void hub?.invoke('ToggleMessageReaction', id, em)}
+          onSendOverlay={(em) => void hub?.invoke('SendReactionOverlay', em)}
+          onRevealSurprise={(id) => void hub?.invoke('RevealSurpriseMessage', id)}
+          onAddPlaylist={(title, url, kind) => void hub?.invoke('AddPlaylistItem', title, url, kind)}
+          onUpvotePlaylist={(id) => void hub?.invoke('UpvotePlaylistItem', id)}
+          onSetCurrentPlaylist={(id) => void hub?.invoke('SetCurrentPlaylistItem', id)}
+          onRemovePlaylist={(id) => void hub?.invoke('RemovePlaylistItem', id)}
+          onCreatePoll={(q, opts) => void hub?.invoke('CreatePoll', q, opts)}
+          onVotePoll={(id, idx) => void hub?.invoke('VotePoll', id, idx)}
+          onClosePoll={(id) => void hub?.invoke('ClosePoll', id)}
+          onModerate={(targetId, action) => void hub?.invoke('ModerateParticipant', targetId, action, null)}
+        />
+      </main>
+
+      {/* Dedicated Mobile Bottom Navigation */}
+      <nav className="mobile-bottom-nav" aria-label="Room navigation">
+        <button type="button" className="mobile-nav-btn" data-active={mobileView === 'stage'} onClick={() => setMobileView('stage')}>
+          <Layers size={18} strokeWidth={1.75} />
+          <span>Stage</span>
+        </button>
+        <button type="button" className="mobile-nav-btn" data-active={mobileView === 'sidebar' && sidebarTab === 'chat'} onClick={() => { setSidebarTab('chat'); setMobileView('sidebar'); }}>
+          <MessageSquare size={18} strokeWidth={1.75} />
+          <span>Chat</span>
+        </button>
+        <button type="button" className="mobile-nav-btn" data-active={mobileView === 'sidebar' && sidebarTab === 'playlist'} onClick={() => { setSidebarTab('playlist'); setMobileView('sidebar'); }}>
+          <ListMusic size={18} strokeWidth={1.75} />
+          <span>Queue</span>
+        </button>
+        <button type="button" className="mobile-nav-btn" data-active={mobileView === 'sidebar' && sidebarTab === 'polls'} onClick={() => { setSidebarTab('polls'); setMobileView('sidebar'); }}>
+          <BarChart3 size={18} strokeWidth={1.75} />
+          <span>Polls</span>
+        </button>
+        <button type="button" className="mobile-nav-btn" data-active={mobileView === 'sidebar' && sidebarTab === 'people'} onClick={() => { setSidebarTab('people'); setMobileView('sidebar'); }}>
+          <Users size={18} strokeWidth={1.75} />
+          <span>People</span>
+        </button>
+      </nav>
+
+      {/* User-generated floating chat reactions */}
+      {overlays.map((o, i) => (
+        <div key={o.id} className="reaction-float" style={{ left: `${18 + ((i * 17) % 62)}%` }}>
+          {o.emoji}
+        </div>
+      ))}
+
+      {toast && (
+        <div
+          role="status"
+          className="surface-card animate-in"
+          style={{
+            position: 'fixed',
+            bottom: 72,
+            left: '50%',
+            transform: 'translateX(-50%)',
+            padding: '10px 18px',
+            zIndex: 100,
+            borderColor: 'var(--border-strong)',
+            fontSize: '0.86rem',
+            fontWeight: 500,
+            maxWidth: 'calc(100vw - 32px)',
+            textAlign: 'center',
+          }}
+        >
+          {toast}
+        </div>
+      )}
+    </div>
+  );
+}

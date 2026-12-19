@@ -1,0 +1,15 @@
+C:\Users\shaik\Downloads\AntigravityProjects\Roomverse\backend\Roomverse.Games\bin\Debug\net11.0\Roomverse.Games.deps.json
+C:\Users\shaik\Downloads\AntigravityProjects\Roomverse\backend\Roomverse.Games\bin\Debug\net11.0\Roomverse.Games.dll
+C:\Users\shaik\Downloads\AntigravityProjects\Roomverse\backend\Roomverse.Games\bin\Debug\net11.0\Roomverse.Games.pdb
+C:\Users\shaik\Downloads\AntigravityProjects\Roomverse\backend\Roomverse.Games\bin\Debug\net11.0\Roomverse.Core.dll
+C:\Users\shaik\Downloads\AntigravityProjects\Roomverse\backend\Roomverse.Games\bin\Debug\net11.0\Roomverse.Core.pdb
+C:\Users\shaik\Downloads\AntigravityProjects\Roomverse\backend\Roomverse.Games\obj\Debug\net11.0\Roomverse.Games.csproj.AssemblyReference.cache
+C:\Users\shaik\Downloads\AntigravityProjects\Roomverse\backend\Roomverse.Games\obj\Debug\net11.0\Roomverse.Games.GeneratedMSBuildEditorConfig.editorconfig
+C:\Users\shaik\Downloads\AntigravityProjects\Roomverse\backend\Roomverse.Games\obj\Debug\net11.0\Roomverse.Games.AssemblyInfoInputs.cache
+C:\Users\shaik\Downloads\AntigravityProjects\Roomverse\backend\Roomverse.Games\obj\Debug\net11.0\Roomverse.Games.AssemblyInfo.cs
+C:\Users\shaik\Downloads\AntigravityProjects\Roomverse\backend\Roomverse.Games\obj\Debug\net11.0\Roomverse.Games.csproj.CoreCompileInputs.cache
+C:\Users\shaik\Downloads\AntigravityProjects\Roomverse\backend\Roomverse.Games\obj\Debug\net11.0\Roomvers.EC1F2E14.Up2Date
+C:\Users\shaik\Downloads\AntigravityProjects\Roomverse\backend\Roomverse.Games\obj\Debug\net11.0\Roomverse.Games.dll
+C:\Users\shaik\Downloads\AntigravityProjects\Roomverse\backend\Roomverse.Games\obj\Debug\net11.0\refint\Roomverse.Games.dll
+C:\Users\shaik\Downloads\AntigravityProjects\Roomverse\backend\Roomverse.Games\obj\Debug\net11.0\Roomverse.Games.pdb
+C:\Users\shaik\Downloads\AntigravityProjects\Roomverse\backend\Roomverse.Games\obj\Debug\net11.0\ref\Roomverse.Games.dll

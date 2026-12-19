@@ -1,0 +1,25 @@
+{
+  "name": "Roomverse",
+  "short_name": "Roomverse",
+  "description": "Different places. One universe. Real-time social watch-party lounge for couples, friends, and groups.",
+  "start_url": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#09080c",
+  "theme_color": "#09080c",
+  "categories": ["entertainment", "social", "games"],
+  "icons": [
+    {
+      "src": "/icon-192.svg",
+      "sizes": "192x192",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/icon-512.svg",
+      "sizes": "512x512",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
