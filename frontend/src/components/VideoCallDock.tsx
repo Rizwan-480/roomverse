@@ -115,6 +115,10 @@ function VideoTile({
   callMuted,
   onTogglePin,
   canFullscreen,
+  canSwitchCamera,
+  isSwitchingCamera,
+  facingMode,
+  onSwitchCamera,
 }: {
   tile: CallTileItem;
   isSpeaking: boolean;
@@ -124,6 +128,10 @@ function VideoTile({
   callMuted: boolean;
   onTogglePin: () => void;
   canFullscreen: boolean;
+  canSwitchCamera?: boolean;
+  isSwitchingCamera?: boolean;
+  facingMode?: 'user' | 'environment';
+  onSwitchCamera?: () => void;
 }) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -187,6 +195,18 @@ function VideoTile({
 
       {/* Top overlay controls */}
       <div className="video-tile-actions">
+        {tile.isLocal && hasLiveVideo && canSwitchCamera && onSwitchCamera && (
+          <button
+            type="button"
+            className="video-tile-icon-btn"
+            disabled={isSwitchingCamera}
+            onClick={onSwitchCamera}
+            title={facingMode === 'environment' ? 'Switch to front camera' : 'Switch to rear camera'}
+            aria-label={facingMode === 'environment' ? 'Switch to front camera' : 'Switch to rear camera'}
+          >
+            <SwitchCamera size={13} />
+          </button>
+        )}
         <button
           type="button"
           className="video-tile-icon-btn"
@@ -248,6 +268,8 @@ export function VideoCallDock({
   onToggleCam,
   onToggleMic,
   onSwitchCamera,
+  canSwitchCamera,
+  isSwitchingCamera,
   facingMode,
 }: {
   participants: Participant[];
@@ -262,6 +284,8 @@ export function VideoCallDock({
   onToggleCam: () => void;
   onToggleMic: () => void;
   onSwitchCamera?: () => void;
+  canSwitchCamera?: boolean;
+  isSwitchingCamera?: boolean;
   facingMode?: 'user' | 'environment';
 }) {
   const [collapsed, setCollapsed] = useState(false);
@@ -386,10 +410,11 @@ export function VideoCallDock({
               >
                 {camEnabled ? <Video size={13} /> : <VideoOff size={13} />}
               </button>
-              {camEnabled && onSwitchCamera && (
+              {camEnabled && canSwitchCamera && onSwitchCamera && (
                 <button
                   type="button"
                   className="btn btn-sm"
+                  disabled={isSwitchingCamera}
                   onClick={onSwitchCamera}
                   title={facingMode === 'environment' ? 'Switch to front camera' : 'Switch to rear camera'}
                   aria-label="Switch front or rear camera"
@@ -502,6 +527,10 @@ export function VideoCallDock({
                   callVolume={callVolume}
                   callMuted={callMuted}
                   canFullscreen={canFullscreen}
+                  canSwitchCamera={canSwitchCamera}
+                  isSwitchingCamera={isSwitchingCamera}
+                  facingMode={facingMode}
+                  onSwitchCamera={onSwitchCamera}
                   onTogglePin={() =>
                     setPinnedId((cur) => (cur === spotlightTile.participantId ? null : spotlightTile.participantId))
                   }
@@ -520,6 +549,10 @@ export function VideoCallDock({
                         callVolume={callVolume}
                         callMuted={callMuted}
                         canFullscreen={canFullscreen}
+                        canSwitchCamera={canSwitchCamera}
+                        isSwitchingCamera={isSwitchingCamera}
+                        facingMode={facingMode}
+                        onSwitchCamera={onSwitchCamera}
                         onTogglePin={() => setPinnedId(tile.participantId)}
                       />
                     ))}
@@ -537,6 +570,10 @@ export function VideoCallDock({
                   callVolume={callVolume}
                   callMuted={callMuted}
                   canFullscreen={canFullscreen}
+                  canSwitchCamera={canSwitchCamera}
+                  isSwitchingCamera={isSwitchingCamera}
+                  facingMode={facingMode}
+                  onSwitchCamera={onSwitchCamera}
                   onTogglePin={() =>
                     setPinnedId((cur) => (cur === tile.participantId ? null : tile.participantId))
                   }

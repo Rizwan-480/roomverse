@@ -41,6 +41,13 @@ import { VideoCallDock } from './components/VideoCallDock';
 import { WhiteboardPanel } from './components/WhiteboardPanel';
 import { detectDeviceCapabilities } from './utils/capabilities';
 import {
+  acquireCameraStream,
+  detectTrackFacing,
+  getCameraInventory,
+  pickNextCameraDeviceId,
+  type CameraFacing,
+} from './utils/cameraSwitch';
+import {
   MIC_VOICE_AUDIO_CONSTRAINTS,
   RAW_STEREO_AUDIO_CONSTRAINTS,
   applyHighBitrateAudioSender,
@@ -115,7 +122,11 @@ export default function App() {
   const [customChallengeTitle, setCustomChallengeTitle] = useState('');
   const [customChallengeDesc, setCustomChallengeDesc] = useState('');
   const [customChallengeCat, setCustomChallengeCat] = useState<'couple' | 'group' | 'surprise'>('group');
-  const [facingMode, setFacingMode] = useState<'user' | 'environment'>('user');
+  const [facingMode, setFacingMode] = useState<CameraFacing>('user');
+  const [hasMultipleCameras, setHasMultipleCameras] = useState(false);
+  const [isSwitchingCamera, setIsSwitchingCamera] = useState(false);
+  const cameraDevicesRef = useRef<MediaDeviceInfo[]>([]);
+  const cameraSwitchBusyRef = useRef(false);
 
   // Mobile-optimized navigation state
   const [sidebarTab, setSidebarTab] = useState<'chat' | 'playlist' | 'polls' | 'people'>('chat');
@@ -156,6 +167,23 @@ export default function App() {
     document.documentElement.setAttribute('data-theme', theme);
     if (ambientOn) soundEngine.setAmbient(true, theme);
   }, [theme, ambientOn]);
+
+  useEffect(() => {
+    if (!capabilities.canUserMedia) return;
+    let active = true;
+    const refreshCameras = async () => {
+      const inv = await getCameraInventory();
+      if (!active) return;
+      cameraDevicesRef.current = inv.devices;
+      setHasMultipleCameras(inv.hasMultiple);
+    };
+    void refreshCameras();
+    navigator.mediaDevices?.addEventListener?.('devicechange', refreshCameras);
+    return () => {
+      active = false;
+      navigator.mediaDevices?.removeEventListener?.('devicechange', refreshCameras);
+    };
+  }, [capabilities.canUserMedia]);
 
   // Keyboard shortcut: press "m" outside inputs to mute/unmute microphone
   useEffect(() => {
@@ -653,8 +681,21 @@ export default function App() {
       setLocalCamStream(camStream);
       setCamEnabled(true);
 
-      camStream.getVideoTracks()[0]?.addEventListener('ended', () => {
-        releaseLocalCallKind('cam');
+      const initialTrack = camStream.getVideoTracks()[0];
+      if (initialTrack) {
+        setFacingMode(detectTrackFacing(initialTrack, facingMode));
+        initialTrack.addEventListener('ended', () => {
+          // Ignore ended events fired manually during a front/rear camera switch
+          if (!cameraSwitchBusyRef.current) {
+            releaseLocalCallKind('cam');
+          }
+        });
+      }
+
+      // Re-enumerate cameras now that camera permission is granted (labels & full count become visible)
+      void getCameraInventory().then((inv) => {
+        cameraDevicesRef.current = inv.devices;
+        setHasMultipleCameras(inv.hasMultiple);
       });
 
       for (const p of participantsRef.current) {
@@ -667,49 +708,108 @@ export default function App() {
     }
   }
 
-  // Front/rear camera switch without interrupting active calls (uses RTCRtpSender.replaceTrack)
+  // Bidirectional front/rear camera switch on mobile, tablet & multi-cam devices.
+  // Uses RTCRtpSender.replaceTrack so active calls & audio are never interrupted.
   async function switchCameraFacing() {
-    if (!capabilities.canUserMedia || !localCamRef.current) return;
-    const nextFacing: 'user' | 'environment' = facingMode === 'user' ? 'environment' : 'user';
+    if (!capabilities.canUserMedia || !localCamRef.current || cameraSwitchBusyRef.current) return;
+
+    cameraSwitchBusyRef.current = true;
+    setIsSwitchingCamera(true);
+
+    const prevStream = localCamRef.current;
+    const prevTrack = prevStream.getVideoTracks()[0];
+    const prevSettings = prevTrack?.getSettings?.();
+    const prevDeviceId = prevSettings?.deviceId;
+    const prevFacing = prevTrack ? detectTrackFacing(prevTrack, facingMode) : facingMode;
+    const nextFacing: CameraFacing = prevFacing === 'user' ? 'environment' : 'user';
+    const width = capabilities.isLowEndDevice ? 320 : 480;
+    const height = capabilities.isLowEndDevice ? 240 : 360;
+
     try {
-      const nextStream = await navigator.mediaDevices.getUserMedia({
-        video: {
-          facingMode: { exact: nextFacing },
-          width: { ideal: capabilities.isLowEndDevice ? 320 : 480 },
-          height: { ideal: capabilities.isLowEndDevice ? 240 : 360 },
-        },
-        audio: false,
-      }).catch(() =>
-        navigator.mediaDevices.getUserMedia({
-          video: {
-            facingMode: { ideal: nextFacing },
-            width: { ideal: capabilities.isLowEndDevice ? 320 : 480 },
-            height: { ideal: capabilities.isLowEndDevice ? 240 : 360 },
-          },
-          audio: false,
-        })
-      );
+      // Refresh device list so USB/virtual/mobile lenses are up to date
+      const inv = await getCameraInventory();
+      cameraDevicesRef.current = inv.devices;
+      setHasMultipleCameras(inv.hasMultiple);
+
+      const targetDeviceId = pickNextCameraDeviceId(inv.devices, prevDeviceId, nextFacing);
+      let nextStream: MediaStream | null = null;
+
+      // Attempt 1: Seamless swap (open new lens while keeping old lens live)
+      try {
+        nextStream = await acquireCameraStream({
+          desiredFacing: nextFacing,
+          targetDeviceId,
+          width,
+          height,
+        });
+      } catch {
+        // Attempt 2: Many Android/iOS devices lock camera hardware to 1 active stream.
+        // Stop ONLY the video track (microphone & audio senders stay untouched!) and retry.
+        prevStream.getVideoTracks().forEach((t) => t.stop());
+        nextStream = await acquireCameraStream({
+          desiredFacing: nextFacing,
+          targetDeviceId,
+          width,
+          height,
+        });
+      }
 
       const newTrack = nextStream.getVideoTracks()[0];
-      if (!newTrack) return;
+      if (!newTrack) throw new Error('No video track returned.');
 
-      // Seamlessly replace video track on every active call peer connection
+      // Replace the outgoing video track on every active peer connection with zero renegotiation.
       for (const pc of callPeersRef.current.values()) {
-        const videoSender = pc.getSenders().find((s) => s.track?.kind === 'video');
+        const videoSender = pc.getSenders().find((s) => s.track?.kind === 'video' || (s.track === null && pc.getTransceivers().some((tr) => tr.sender === s && tr.receiver.track?.kind === 'video')));
         if (videoSender) {
           await videoSender.replaceTrack(newTrack);
         }
       }
 
-      // Stop old camera track only after replacement succeeds
-      localCamRef.current.getTracks().forEach((t) => t.stop());
+      // Stop previous video track(s) if they weren't already stopped in Attempt 2
+      prevStream.getVideoTracks().forEach((t) => {
+        if (t !== newTrack && t.readyState === 'live') t.stop();
+      });
+
+      const resolvedFacing = detectTrackFacing(newTrack, nextFacing);
       localCamRef.current = nextStream;
       setLocalCamStream(nextStream);
-      setFacingMode(nextFacing);
-      newTrack.addEventListener('ended', () => releaseLocalCallKind('cam'));
-      showToast(nextFacing === 'environment' ? 'Switched to rear camera.' : 'Switched to front camera.');
+      setFacingMode(resolvedFacing);
+      newTrack.addEventListener('ended', () => {
+        if (!cameraSwitchBusyRef.current) {
+          releaseLocalCallKind('cam');
+        }
+      });
+      showToast(resolvedFacing === 'environment' ? 'Switched to rear camera.' : 'Switched to front camera.');
     } catch {
+      // If Attempt 2 stopped the previous track, attempt to restore the previous camera gracefully
+      if (prevTrack && prevTrack.readyState !== 'live') {
+        try {
+          const restored = await acquireCameraStream({
+            desiredFacing: prevFacing,
+            targetDeviceId: prevDeviceId ?? null,
+            width,
+            height,
+          });
+          const restoredTrack = restored.getVideoTracks()[0];
+          if (restoredTrack) {
+            for (const pc of callPeersRef.current.values()) {
+              const videoSender = pc.getSenders().find((s) => s.track?.kind === 'video');
+              if (videoSender) await videoSender.replaceTrack(restoredTrack);
+            }
+            localCamRef.current = restored;
+            setLocalCamStream(restored);
+            restoredTrack.addEventListener('ended', () => {
+              if (!cameraSwitchBusyRef.current) releaseLocalCallKind('cam');
+            });
+          }
+        } catch {
+          releaseLocalCallKind('cam');
+        }
+      }
       showToast('Unable to switch camera on this device.');
+    } finally {
+      cameraSwitchBusyRef.current = false;
+      setIsSwitchingCamera(false);
     }
   }
 
@@ -793,8 +893,8 @@ export default function App() {
               <button type="button" className={`btn btn-sm ${camEnabled ? 'btn-primary' : ''}`} onClick={() => void toggleCameraOrMic('cam')} title="Toggle Camera" aria-label="Toggle Camera">
                 {camEnabled ? <Video size={14} /> : <VideoOff size={14} />}
               </button>
-              {camEnabled && (
-                <button type="button" className="btn btn-sm" onClick={() => void switchCameraFacing()} title="Switch Camera" aria-label="Switch Camera">
+              {camEnabled && hasMultipleCameras && (
+                <button type="button" className="btn btn-sm" disabled={isSwitchingCamera} onClick={() => void switchCameraFacing()} title={facingMode === 'environment' ? 'Switch to front camera' : 'Switch to rear camera'} aria-label="Switch Camera">
                   <SwitchCamera size={14} />
                 </button>
               )}
@@ -843,6 +943,8 @@ export default function App() {
         onToggleCam={() => void toggleCameraOrMic('cam')}
         onToggleMic={() => void toggleCameraOrMic('mic')}
         onSwitchCamera={() => void switchCameraFacing()}
+        canSwitchCamera={hasMultipleCameras}
+        isSwitchingCamera={isSwitchingCamera}
         facingMode={facingMode}
       />
 
