@@ -125,7 +125,7 @@ export function LandingPage({
               <Gamepad2 size={18} strokeWidth={1.75} color="var(--accent)" />
               <div>
                 <div className="font-ui" style={{ fontWeight: 600, fontSize: '0.88rem' }}>Ten Live Games</div>
-                <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>PRISMA cards, Trivia, Pictionary and more</div>
+                <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>UNO, Trivia, Pictionary and more</div>
               </div>
             </div>
             <div className="feature-row">

@@ -55,20 +55,25 @@ public static class ParticipantStatuses
 /// </summary>
 public static class GameTypes
 {
-    public const string Prisma = "prisma";               // UNO-style card game
+    public const string Uno = "uno";
     public const string TicTacToe = "tictactoe";
     public const string TruthOrDare = "truthordare";
     public const string WouldYouRather = "wouldyourather";
     public const string NeverHaveIEver = "neverhaveiever";
     public const string CoupleQuiz = "couplequiz";
+    public const string Friendship = "friendship";
     public const string Trivia = "trivia";
+    public const string Song = "song";
     public const string Pictionary = "pictionary";
     public const string Charades = "charades";
     public const string Memory = "memory";
+    public const string Reaction = "reaction";
+    public const string Story = "story";
 
     public static readonly IReadOnlySet<string> All = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
     {
-        Prisma, TicTacToe, TruthOrDare, WouldYouRather, NeverHaveIEver,
-        CoupleQuiz, Trivia, Pictionary, Charades, Memory
+        Uno, TicTacToe, TruthOrDare, WouldYouRather, NeverHaveIEver,
+        CoupleQuiz, Friendship, Trivia, Song, Pictionary, Charades,
+        Memory, Reaction, Story
     };
 }

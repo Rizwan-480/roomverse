@@ -6,22 +6,22 @@ using Xunit;
 
 namespace Roomverse.Tests;
 
-public class PrismaGameTests
+public class UnoGameTests
 {
     [Fact]
     public void DealNewRound_DealsSevenCardsEachAndConserves108Cards()
     {
         var p1 = (Guid.NewGuid(), "Aria");
         var p2 = (Guid.NewGuid(), "Leo");
-        var engine = new PrismaGameEngine([p1, p2]);
+        var engine = new UnoGameEngine([p1, p2]);
 
         var v1 = engine.GetViewForPlayer(p1.Item1);
         var v2 = engine.GetViewForPlayer(p2.Item1);
 
         Assert.Equal(7, v1.YourHand.Count);
         Assert.Equal(7, v2.YourHand.Count);
-        // 7 + 7 + 1 top card + deckCount == 108
-        Assert.Equal(108, v1.YourHand.Count + v2.YourHand.Count + 1 + v1.DeckCount);
+        // Opening card may be Draw2 (which adds 2 cards to p1), so conserve total across hands + discard + deck.
+        Assert.Equal(108, v1.YourHand.Count + v2.YourHand.Count + v1.DiscardCount + v1.DeckCount);
     }
 
     [Fact]
@@ -29,28 +29,42 @@ public class PrismaGameTests
     {
         var p1 = (Guid.NewGuid(), "Aria");
         var p2 = (Guid.NewGuid(), "Leo");
-        var engine = new PrismaGameEngine([p1, p2]);
+        var engine = new UnoGameEngine([p1, p2]);
 
-        var v2 = engine.GetViewForPlayer(p2.Item1);
-        var res = engine.PlayCard(p2.Item1, v2.YourHand[0].Id, "crimson");
+        var v1 = engine.GetViewForPlayer(p1.Item1);
+        var notTurnId = v1.CurrentTurnParticipantId == p1.Item1 ? p2.Item1 : p1.Item1;
+        var hand = engine.GetViewForPlayer(notTurnId).YourHand;
+        var res = engine.PlayCard(notTurnId, hand[0].Id, "red");
 
         Assert.False(res.Ok);
         Assert.Contains("turn", res.Error, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
-    public void DrawCard_AddsOneCardAndPassesTurn()
+    public void DrawCard_AddsOneCardAndEnforcesPlayOrPass()
     {
         var p1 = (Guid.NewGuid(), "Aria");
         var p2 = (Guid.NewGuid(), "Leo");
-        var engine = new PrismaGameEngine([p1, p2]);
+        var engine = new UnoGameEngine([p1, p2]);
 
-        var res = engine.DrawCard(p1.Item1);
+        var turnId = engine.GetViewForPlayer(p1.Item1).CurrentTurnParticipantId;
+        var before = engine.GetViewForPlayer(turnId).YourHand.Count;
+
+        var res = engine.DrawCard(turnId);
         Assert.True(res.Ok);
 
-        var v1 = engine.GetViewForPlayer(p1.Item1);
-        Assert.Equal(8, v1.YourHand.Count);
-        Assert.Equal(p2.Item1, v1.CurrentTurnParticipantId);
+        var afterView = engine.GetViewForPlayer(turnId);
+        Assert.Equal(before + 1, afterView.YourHand.Count);
+
+        if (afterView.HasDrawnThisTurn)
+        {
+            Assert.True(engine.PassTurn(turnId).Ok);
+            Assert.NotEqual(turnId, engine.GetViewForPlayer(turnId).CurrentTurnParticipantId);
+        }
+        else
+        {
+            Assert.NotEqual(turnId, afterView.CurrentTurnParticipantId);
+        }
     }
 
     [Fact]
@@ -58,10 +72,107 @@ public class PrismaGameTests
     {
         var p1 = (Guid.NewGuid(), "Aria");
         var p2 = (Guid.NewGuid(), "Leo");
-        var engine = new PrismaGameEngine([p1, p2]);
+        var engine = new UnoGameEngine([p1, p2]);
 
         var res = engine.CatchUno(p1.Item1, p2.Item1);
         Assert.False(res.Ok);
+    }
+}
+
+public class MemoryAndNewGamesTests
+{
+    [Fact]
+    public void MemoryMatch_GenerationGuardPreventsStaleTimerCorruption()
+    {
+        var p1 = (Guid.NewGuid(), "Aria");
+        var p2 = (Guid.NewGuid(), "Leo");
+        var mem = new MemoryMatchEngine([p1, p2], pairs: 4);
+        int oldGen = mem.CurrentGeneration;
+
+        mem.Reset();
+        Assert.True(mem.CurrentGeneration > oldGen);
+        Assert.False(mem.ResolveMismatch(oldGen));
+    }
+
+    [Fact]
+    public void PartyGameEngine_DoesNotRepeatPromptsUntilDeckExhausted()
+    {
+        var p1 = (Guid.NewGuid(), "Aria");
+        var prompts = Enumerable.Range(1, 5)
+            .Select(i => new GamePromptRecord { PromptId = i, GameType = "trivia", PromptText = $"Q{i}", Choices = ["A", "B"], CorrectAnswerIndex = 0 })
+            .ToList();
+
+        var engine = new PartyGameEngine("trivia", prompts, [p1]);
+        var seen = new HashSet<int> { engine.CurrentPrompt.PromptId };
+        for (int i = 0; i < 4; i++)
+        {
+            engine.NextRound();
+            Assert.True(seen.Add(engine.CurrentPrompt.PromptId), "Duplicate prompt appeared before deck exhausted!");
+        }
+        Assert.Equal(5, seen.Count);
+    }
+
+    [Fact]
+    public void ReactionChallenge_HandlesFalseStartAndValidWinner()
+    {
+        var p1 = (Guid.NewGuid(), "Aria");
+        var p2 = (Guid.NewGuid(), "Leo");
+        var rx = new ReactionChallengeEngine([p1, p2]);
+
+        var (_, gen) = rx.BeginCountdown();
+        var early = rx.Tap(p1.Item1);
+        Assert.True(early.Ok);
+        Assert.False(early.ScoredWin);
+
+        Assert.True(rx.TriggerGo(gen));
+        var valid = rx.Tap(p2.Item1);
+        Assert.True(valid.Ok);
+        Assert.True(valid.ScoredWin);
+        Assert.Equal(p2.Item1, valid.WinnerId);
+    }
+
+    [Fact]
+    public void CollaborativeStory_RotatesTurnsCleanly()
+    {
+        var p1 = (Guid.NewGuid(), "Aria");
+        var p2 = (Guid.NewGuid(), "Leo");
+        var st = new CollaborativeStoryEngine([p1, p2]);
+
+        Assert.False(st.AddLine(p2.Item1, "Wrong turn!").Ok);
+        Assert.True(st.AddLine(p1.Item1, "A golden envelope slid under the door.").Ok);
+        Assert.Equal(p2.Item1, st.GetState().CurrentTurnId);
+    }
+
+    [Fact]
+    public void TruthOrDare_SupportsPlayerSelectionChooseCompleteAndSkip()
+    {
+        var p1 = (Guid.NewGuid(), "Aria");
+        var p2 = (Guid.NewGuid(), "Leo");
+        var prompts = new List<GamePromptRecord>
+        {
+            new() { PromptId = 1, GameType = "truthordare", Category = "truth", Difficulty = "easy", PromptText = "Truth 1" },
+            new() { PromptId = 2, GameType = "truthordare", Category = "dare", Difficulty = "medium", PromptText = "Dare 1" }
+        };
+
+        var tod = new PartyGameEngine("truthordare", prompts, [p1, p2]);
+        Assert.True(tod.SelectActor(p2.Item1));
+        Assert.Equal(p2.Item1, tod.CurrentActor.Id);
+
+        Assert.True(tod.ChooseTruthOrDare(p2.Item1, "dare").Ok);
+        Assert.Equal("Dare 1", tod.CurrentPrompt.PromptText);
+
+        var complete = tod.CompleteTruthOrDare(p2.Item1, true);
+        Assert.True(complete.Ok);
+        Assert.Equal(35, complete.PointsAwarded);
+        Assert.Equal(p2.Item1, complete.ScorerId);
+        // Turn advances to next player
+        Assert.Equal(p1.Item1, tod.CurrentActor.Id);
+
+        Assert.True(tod.ChooseTruthOrDare(p1.Item1, "truth").Ok);
+        var skip = tod.CompleteTruthOrDare(p1.Item1, false);
+        Assert.True(skip.Ok);
+        Assert.Equal(0, skip.PointsAwarded);
+        Assert.Equal(p2.Item1, tod.CurrentActor.Id);
     }
 }
 

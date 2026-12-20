@@ -23,12 +23,16 @@ import {
   BarChart3,
   Users,
   Layers,
+  Award,
+  CheckCircle2,
+  Target,
+  SwitchCamera,
 } from 'lucide-react';
 import { fetchIceConfig, getHubUrl, reconnectSession } from './api/client';
 import { soundEngine } from './audio/soundEngine';
 import { BrandMark } from './components/BrandLogo';
 import { ChatSidebar } from './components/ChatSidebar';
-import { GameArcade } from './components/GameArcade';
+import { GameArcade, type AnyGameState } from './components/GameArcade';
 import { IconGlyph } from './components/IconGlyph';
 import { LandingPage } from './components/LandingPage';
 import { SplashScreen } from './components/SplashScreen';
@@ -45,21 +49,22 @@ import {
   preferHighQualityStereoOpus,
 } from './utils/webrtcAudio';
 import type {
+  CelebrationEvent,
   ChatMessage,
+  DateNightActivity,
   DrawStroke,
   GameKey,
-  MemoryState,
   Participant,
-  PartyState,
   PlaylistItem,
   Poll,
-  PrismaState,
   ReactionOverlayItem,
+  RoomChallenge,
   RoomMode,
   RoomSummary,
   RoomTheme,
+  RouletteSpinEvent,
+  ScheduledSecretInfo,
   SessionResponse,
-  TicTacToeState,
 } from './types/roomverse';
 
 const SESSION_KEY = 'roomverse_session_token';
@@ -71,12 +76,11 @@ const THEME_OPTIONS: { key: RoomTheme; label: string }[] = [
   { key: 'space', label: 'Space' },
 ];
 
-const DATE_NIGHT_PROMPTS = [
-  'Share your favorite memory together in three words.',
-  'Pick a movie snack combo that defines tonight.',
-  'Name a destination you want to visit together next year.',
-  'Queue up one song that always lifts your mood.',
-  'Write a sealed Surprise Note in chat to open later.',
+const DATE_NIGHT_ACTIVITIES: { id: string; title: string; description: string; suggestedTheme: RoomTheme }[] = [
+  { id: 'cinema-cozy', title: 'Candlelit Cinema Night', description: 'Pick a feel-good movie, dim the room theme, and send a sealed note for the credits.', suggestedTheme: 'cozy' },
+  { id: 'stargaze', title: 'Rooftop Stargazing Chat', description: 'Space Lounge ambience with Couple Quiz and Collaborative Storytelling.', suggestedTheme: 'space' },
+  { id: 'rainy-sketch', title: 'Rainy Evening Doodle Date', description: 'Soft rain soundscape while sketching each other on the synced whiteboard.', suggestedTheme: 'rainy' },
+  { id: 'arcade-clash', title: 'Neon Arcade Showdown', description: 'UNO, Reaction Race, and Guess the Song back-to-back for the crown.', suggestedTheme: 'neon' },
 ];
 
 export default function App() {
@@ -94,7 +98,7 @@ export default function App() {
   const [playlist, setPlaylist] = useState<PlaylistItem[]>([]);
   const [polls, setPolls] = useState<Poll[]>([]);
   const [strokes, setStrokes] = useState<DrawStroke[]>([]);
-  const [gameState, setGameState] = useState<PrismaState | TicTacToeState | MemoryState | PartyState | null>(null);
+  const [gameState, setGameState] = useState<AnyGameState | null>(null);
   const [typingUsers, setTypingUsers] = useState<string[]>([]);
   const [overlays, setOverlays] = useState<ReactionOverlayItem[]>([]);
   const [toast, setToast] = useState<string | null>(null);
@@ -102,7 +106,16 @@ export default function App() {
   const [ambientOn, setAmbientOn] = useState(false);
   const [sfxOn, setSfxOn] = useState(true);
   const [hostReconnectNotice, setHostReconnectNotice] = useState<string | null>(null);
-  const [datePromptIdx, setDatePromptIdx] = useState(0);
+  const [rouletteResult, setRouletteResult] = useState<RouletteSpinEvent | null>(null);
+  const [activeChallenge, setActiveChallenge] = useState<RoomChallenge | null>(null);
+  const [activeDateNight, setActiveDateNight] = useState<DateNightActivity | null>(null);
+  const [achievements, setAchievements] = useState<Record<string, string[]>>({});
+  const [scheduledSecrets, setScheduledSecrets] = useState<ScheduledSecretInfo[]>([]);
+  const [celebration, setCelebration] = useState<CelebrationEvent | null>(null);
+  const [customChallengeTitle, setCustomChallengeTitle] = useState('');
+  const [customChallengeDesc, setCustomChallengeDesc] = useState('');
+  const [customChallengeCat, setCustomChallengeCat] = useState<'couple' | 'group' | 'surprise'>('group');
+  const [facingMode, setFacingMode] = useState<'user' | 'environment'>('user');
 
   // Mobile-optimized navigation state
   const [sidebarTab, setSidebarTab] = useState<'chat' | 'playlist' | 'polls' | 'people'>('chat');
@@ -328,11 +341,30 @@ export default function App() {
     conn.on('PlaylistUpdated', (list: PlaylistItem[]) => setPlaylist(list));
     conn.on('PollsUpdated', (list: Poll[]) => setPolls(list));
 
-    conn.on('GameStateUpdated', (state: PrismaState | TicTacToeState | MemoryState | PartyState) => {
+    conn.on('GameStateUpdated', (state: AnyGameState) => {
       setGameState(state);
       soundEngine.playCard();
       if ('phase' in state && state.phase === 'RoundOver') soundEngine.playWinFanfare();
       if ('winnerName' in state && state.winnerName && state.gameType === 'tictactoe') soundEngine.playWinFanfare();
+    });
+
+    conn.on('RouletteSpun', (ev: RouletteSpinEvent) => {
+      setRouletteResult(ev);
+      soundEngine.playPop();
+      showToast(`Roulette landed on ${ev.pickedGame.toUpperCase()}!`);
+    });
+
+    conn.on('ChallengeUpdated', (ch: RoomChallenge) => setActiveChallenge(ch));
+    conn.on('DateNightUpdated', (dn: DateNightActivity) => {
+      setActiveDateNight(dn);
+      showToast(`Virtual Date Night: ${dn.title}`);
+    });
+    conn.on('AchievementsUpdated', (map: Record<string, string[]>) => setAchievements(map));
+    conn.on('ScheduledSecretsUpdated', (list: ScheduledSecretInfo[]) => setScheduledSecrets(list));
+    conn.on('CelebrationTriggered', (ev: CelebrationEvent) => {
+      setCelebration(ev);
+      soundEngine.playWinFanfare();
+      setTimeout(() => setCelebration((cur) => (cur?.title === ev.title && cur?.subtitle === ev.subtitle ? null : cur)), 3400);
     });
 
     conn.on('PeerJoined', async (data: { participantId: string }) => {
@@ -610,7 +642,11 @@ export default function App() {
     try {
       // Request ONLY camera access — never prompts for microphone
       const camStream = await navigator.mediaDevices.getUserMedia({
-        video: { width: { ideal: capabilities.isLowEndDevice ? 320 : 480 }, height: { ideal: capabilities.isLowEndDevice ? 240 : 360 } },
+        video: {
+          facingMode: { ideal: facingMode },
+          width: { ideal: capabilities.isLowEndDevice ? 320 : 480 },
+          height: { ideal: capabilities.isLowEndDevice ? 240 : 360 },
+        },
         audio: false,
       });
       localCamRef.current = camStream;
@@ -628,6 +664,52 @@ export default function App() {
       }
     } catch {
       showToast('Camera permission denied or unavailable.');
+    }
+  }
+
+  // Front/rear camera switch without interrupting active calls (uses RTCRtpSender.replaceTrack)
+  async function switchCameraFacing() {
+    if (!capabilities.canUserMedia || !localCamRef.current) return;
+    const nextFacing: 'user' | 'environment' = facingMode === 'user' ? 'environment' : 'user';
+    try {
+      const nextStream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: { exact: nextFacing },
+          width: { ideal: capabilities.isLowEndDevice ? 320 : 480 },
+          height: { ideal: capabilities.isLowEndDevice ? 240 : 360 },
+        },
+        audio: false,
+      }).catch(() =>
+        navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: { ideal: nextFacing },
+            width: { ideal: capabilities.isLowEndDevice ? 320 : 480 },
+            height: { ideal: capabilities.isLowEndDevice ? 240 : 360 },
+          },
+          audio: false,
+        })
+      );
+
+      const newTrack = nextStream.getVideoTracks()[0];
+      if (!newTrack) return;
+
+      // Seamlessly replace video track on every active call peer connection
+      for (const pc of callPeersRef.current.values()) {
+        const videoSender = pc.getSenders().find((s) => s.track?.kind === 'video');
+        if (videoSender) {
+          await videoSender.replaceTrack(newTrack);
+        }
+      }
+
+      // Stop old camera track only after replacement succeeds
+      localCamRef.current.getTracks().forEach((t) => t.stop());
+      localCamRef.current = nextStream;
+      setLocalCamStream(nextStream);
+      setFacingMode(nextFacing);
+      newTrack.addEventListener('ended', () => releaseLocalCallKind('cam'));
+      showToast(nextFacing === 'environment' ? 'Switched to rear camera.' : 'Switched to front camera.');
+    } catch {
+      showToast('Unable to switch camera on this device.');
     }
   }
 
@@ -711,6 +793,11 @@ export default function App() {
               <button type="button" className={`btn btn-sm ${camEnabled ? 'btn-primary' : ''}`} onClick={() => void toggleCameraOrMic('cam')} title="Toggle Camera" aria-label="Toggle Camera">
                 {camEnabled ? <Video size={14} /> : <VideoOff size={14} />}
               </button>
+              {camEnabled && (
+                <button type="button" className="btn btn-sm" onClick={() => void switchCameraFacing()} title="Switch Camera" aria-label="Switch Camera">
+                  <SwitchCamera size={14} />
+                </button>
+              )}
             </>
           )}
           <button type="button" className={`btn btn-sm ${ambientOn ? 'btn-primary' : ''}`} onClick={() => { const n = !ambientOn; setAmbientOn(n); soundEngine.setAmbient(n, theme); }} title="Ambient Soundscape" aria-label="Toggle Ambient Sound">
@@ -755,6 +842,8 @@ export default function App() {
         canFullscreen={capabilities.canFullscreen}
         onToggleCam={() => void toggleCameraOrMic('cam')}
         onToggleMic={() => void toggleCameraOrMic('mic')}
+        onSwitchCamera={() => void switchCameraFacing()}
+        facingMode={facingMode}
       />
 
       <main className="room-main-grid" data-mobile-view={mobileView}>
@@ -786,6 +875,8 @@ export default function App() {
               myId={me.participantId}
               gameState={gameState}
               strokes={strokes}
+              rouletteResult={rouletteResult}
+              onSpinRoulette={() => void hub?.invoke('SpinGameRoulette')}
               onLaunchGame={(k) => void hub?.invoke('LaunchGame', k)}
               onGameAction={(a, pA, pB) => void hub?.invoke('GameAction', a, pA ?? null, pB ?? null)}
               onAddStroke={(s) => {
@@ -820,15 +911,74 @@ export default function App() {
                   </div>
                 )}
 
-                <div className="surface-soft" style={{ padding: 14, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                    <Heart size={18} color="var(--accent)" />
-                    <div>
-                      <div style={{ fontSize: '0.72rem', color: 'var(--accent)', fontWeight: 600, letterSpacing: '0.04em' }}>DATE-NIGHT SPARK</div>
-                      <div style={{ fontSize: '0.9rem' }}>{DATE_NIGHT_PROMPTS[datePromptIdx % DATE_NIGHT_PROMPTS.length]}</div>
-                    </div>
+                {/* Synchronized Virtual Date Nights */}
+                <div className="surface-soft" style={{ padding: 14, display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <Heart size={16} color="var(--accent)" />
+                    <span style={{ fontSize: '0.74rem', color: 'var(--accent)', fontWeight: 700, letterSpacing: '0.04em' }}>SYNCHRONIZED VIRTUAL DATE NIGHT</span>
                   </div>
-                  <button type="button" className="btn btn-sm" onClick={() => setDatePromptIdx((i) => i + 1)}>New Prompt</button>
+                  {activeDateNight && (
+                    <div style={{ fontSize: '0.88rem', color: 'var(--text-primary)' }}>
+                      <strong>{activeDateNight.title}</strong> — {activeDateNight.description}
+                    </div>
+                  )}
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                    {DATE_NIGHT_ACTIVITIES.map((dn) => (
+                      <button
+                        key={dn.id}
+                        type="button"
+                        disabled={!me.isHost}
+                        className={`btn btn-sm ${activeDateNight?.id === dn.id ? 'btn-primary' : ''}`}
+                        onClick={() => void hub?.invoke('SetDateNightActivity', dn.id, dn.title, dn.description, dn.suggestedTheme)}
+                      >
+                        {dn.title}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Customizable Couple / Group Challenge */}
+                <div className="surface-soft" style={{ padding: 14, display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <Target size={16} color="var(--accent)" />
+                      <span style={{ fontSize: '0.74rem', color: 'var(--accent)', fontWeight: 700, letterSpacing: '0.04em' }}>COUPLE / GROUP CHALLENGE</span>
+                    </div>
+                    {activeChallenge && (
+                      <button type="button" className="btn btn-sm btn-primary" onClick={() => void hub?.invoke('CompleteChallenge')}>
+                        <CheckCircle2 size={13} /> Mark Complete (+{activeChallenge.points} pts)
+                      </button>
+                    )}
+                  </div>
+                  {activeChallenge && (
+                    <div style={{ fontSize: '0.88rem' }}>
+                      <strong>{activeChallenge.title}</strong> ({activeChallenge.category}) — {activeChallenge.description}
+                      {activeChallenge.completedBy.length > 0 && (
+                        <div style={{ fontSize: '0.75rem', color: 'var(--success)', marginTop: 4 }}>
+                          Completed by: {activeChallenge.completedBy.join(', ')}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                  <form
+                    style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      if (!customChallengeTitle.trim()) return;
+                      void hub?.invoke('SetRoomChallenge', customChallengeTitle.trim(), customChallengeDesc.trim(), customChallengeCat, 50);
+                      setCustomChallengeTitle('');
+                      setCustomChallengeDesc('');
+                    }}
+                  >
+                    <input className="input" style={{ flex: '1 1 160px', minHeight: 36, padding: '6px 10px' }} placeholder="Custom challenge title..." value={customChallengeTitle} onChange={(e) => setCustomChallengeTitle(e.target.value)} />
+                    <input className="input" style={{ flex: '1 1 180px', minHeight: 36, padding: '6px 10px' }} placeholder="Short description (optional)" value={customChallengeDesc} onChange={(e) => setCustomChallengeDesc(e.target.value)} />
+                    <select className="input" style={{ width: 100, minHeight: 36, padding: '6px 8px' }} value={customChallengeCat} onChange={(e) => setCustomChallengeCat(e.target.value as 'couple' | 'group' | 'surprise')}>
+                      <option value="group">Group</option>
+                      <option value="couple">Couple</option>
+                      <option value="surprise">Surprise</option>
+                    </select>
+                    <button type="submit" className="btn btn-sm">Set</button>
+                  </form>
                 </div>
               </div>
 
@@ -854,10 +1004,15 @@ export default function App() {
           playlist={playlist}
           polls={polls}
           typingUsers={typingUsers}
+          achievements={achievements}
+          scheduledSecrets={scheduledSecrets}
           activeTab={sidebarTab}
           onTabChange={setSidebarTab}
           onSendChat={(content, type, mediaRef, replyId, replySnippet) =>
             void hub?.invoke('SendChatMessage', content, type ?? 'Text', mediaRef ?? null, replyId ?? null, replySnippet ?? null)
+          }
+          onSendScheduledSecret={(content, delaySeconds) =>
+            void hub?.invoke('SendScheduledSecret', content, delaySeconds)
           }
           onTyping={(t) => void hub?.invoke('SendTyping', t)}
           onToggleReaction={(id, em) => void hub?.invoke('ToggleMessageReaction', id, em)}
@@ -904,6 +1059,19 @@ export default function App() {
           {o.emoji}
         </div>
       ))}
+
+      {/* Animated Celebration Overlay */}
+      {celebration && (
+        <div className="celebration-banner animate-in" role="status">
+          <Award size={20} color="var(--accent)" />
+          <div>
+            <div className="font-ui" style={{ fontWeight: 700, fontSize: '0.95rem' }}>{celebration.title}</div>
+            {celebration.subtitle && (
+              <div style={{ fontSize: '0.78rem', color: 'var(--text-secondary)' }}>{celebration.subtitle}</div>
+            )}
+          </div>
+        </div>
+      )}
 
       {toast && (
         <div

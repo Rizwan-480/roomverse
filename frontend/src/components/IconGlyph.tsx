@@ -28,6 +28,10 @@ import {
   EyeOff,
   Layers,
   User,
+  BookOpen,
+  Timer,
+  Users,
+  Disc3,
 } from 'lucide-react';
 
 /**
@@ -82,8 +86,16 @@ export function IconGlyph({
     case 'popcorn': return <Popcorn {...props} />;
     case 'gift':
     case 'rose': return <Gift {...props} />;
+    case 'uno':
     case 'prisma':
     case 'layers': return <Layers {...props} />;
+    case 'song':
+    case 'disc': return <Disc3 {...props} />;
+    case 'friendship': return <Users {...props} />;
+    case 'reaction':
+    case 'timer': return <Timer {...props} />;
+    case 'story':
+    case 'book': return <BookOpen {...props} />;
     case 'tictactoe':
     case 'circle': return <Circle {...props} />;
     case 'trivia':

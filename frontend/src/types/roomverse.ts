@@ -2,16 +2,20 @@ export type RoomTheme = 'cinema' | 'cozy' | 'neon' | 'rainy' | 'space';
 export type RoomMode = 'Lounge' | 'Theatre' | 'Game';
 
 export type GameKey =
-  | 'prisma'
+  | 'uno'
   | 'tictactoe'
   | 'truthordare'
   | 'wouldyourather'
   | 'neverhaveiever'
   | 'couplequiz'
+  | 'friendship'
   | 'trivia'
+  | 'song'
   | 'pictionary'
   | 'charades'
-  | 'memory';
+  | 'memory'
+  | 'reaction'
+  | 'story';
 
 export interface RoomSummary {
   roomId: string;
@@ -131,21 +135,24 @@ export interface DrawStroke {
   drawerName: string;
 }
 
-export interface PrismaCard {
+export interface UnoCard {
   id: string;
-  color: 'crimson' | 'amber' | 'emerald' | 'cobalt' | 'wild';
+  color: 'red' | 'yellow' | 'green' | 'blue' | 'wild';
   value: string;
 }
 
-export interface PrismaState {
-  gameType: 'prisma';
+export interface UnoState {
+  gameType: 'uno';
   phase: 'Playing' | 'RoundOver';
-  topCard: PrismaCard;
-  activeColor: 'crimson' | 'amber' | 'emerald' | 'cobalt';
+  topCard: UnoCard;
+  activeColor: 'red' | 'yellow' | 'green' | 'blue';
   currentTurnParticipantId: string;
   direction: number;
   deckCount: number;
+  discardCount: number;
   pendingDrawCount: number;
+  hasDrawnThisTurn: boolean;
+  drawnCardId?: string | null;
   canChallengeWild4: boolean;
   wild4AttackerId?: string | null;
   wild4VictimId?: string | null;
@@ -160,7 +167,7 @@ export interface PrismaState {
     saidUno: boolean;
     score: number;
   }[];
-  yourHand: PrismaCard[];
+  yourHand: UnoCard[];
 }
 
 export interface TicTacToeState {
@@ -180,7 +187,11 @@ export interface TicTacToeState {
 
 export interface MemoryState {
   gameType: 'memory';
+  generation: number;
   totalCards: number;
+  matchedPairs: number;
+  totalPairs: number;
+  moves: number;
   matchedIndices: number[];
   revealedSymbols: Record<number, string>;
   currentTurnId: string;
@@ -188,13 +199,60 @@ export interface MemoryState {
   scores: Record<string, number>;
   isComplete: boolean;
   winnerName?: string | null;
+  isTie: boolean;
+  lastAction: string;
+}
+
+export interface ReactionState {
+  gameType: 'reaction';
+  phase: 'Idle' | 'Waiting' | 'Go' | 'Complete';
+  round: number;
+  generation: number;
+  results: {
+    participantId: string;
+    displayName: string;
+    reactionMs: number;
+    falseStart: boolean;
+  }[];
+  winnerName?: string | null;
+  winnerMs?: number | null;
+  scores: Record<string, number>;
+  lastAction: string;
+}
+
+export interface StoryState {
+  gameType: 'story';
+  starter: string;
+  lines: {
+    authorName: string;
+    text: string;
+    createdAtUtc: string;
+  }[];
+  currentTurnId: string;
+  currentTurnName: string;
+  roundCount: number;
   lastAction: string;
 }
 
 export interface PartyState {
-  gameType: Exclude<GameKey, 'prisma' | 'tictactoe' | 'memory'>;
+  gameType: Exclude<GameKey, 'uno' | 'tictactoe' | 'memory' | 'reaction' | 'story'>;
   promptId: number;
+  roundNumber: number;
+  remainingUniquePrompts: number;
   category: string;
+  difficulty?: string;
+  categoryFilter?: string;
+  difficultyFilter?: string;
+  availableCategories?: string[];
+  todPhase?: 'Choosing' | 'Active';
+  todChoice?: 'truth' | 'dare' | null;
+  players?: {
+    participantId: string;
+    displayName: string;
+    score: number;
+    completed: number;
+    skipped: number;
+  }[];
   promptText: string;
   secretLength: number;
   optionA?: string | null;
@@ -214,6 +272,45 @@ export interface PartyState {
   roundWinnerName?: string | null;
   scores: Record<string, number>;
   lastAction: string;
+}
+
+export interface RoomChallenge {
+  id: string;
+  title: string;
+  description: string;
+  category: 'couple' | 'group' | 'surprise';
+  points: number;
+  createdBy: string;
+  createdAtUtc: string;
+  completedBy: string[];
+}
+
+export interface ScheduledSecretInfo {
+  messageId: string;
+  revealAtUtc: string;
+  senderName: string;
+}
+
+export interface DateNightActivity {
+  id: string;
+  title: string;
+  description: string;
+  suggestedTheme: RoomTheme;
+  selectedBy: string;
+}
+
+export interface RouletteSpinEvent {
+  pool?: GameKey[];
+  pickedIndex?: number;
+  pickedGame: GameKey;
+  spinDegrees: number;
+  spunBy: string;
+  autoLaunchMs?: number;
+}
+
+export interface CelebrationEvent {
+  title: string;
+  subtitle: string;
 }
 
 export interface ReactionOverlayItem {

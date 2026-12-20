@@ -23,6 +23,7 @@ public sealed class RoomHub : Hub
     private readonly RoomRepository _rooms;
     private readonly ActivityRepository _activities;
     private readonly RoomRuntimeManager _runtime;
+    private readonly IHubContext<RoomHub> _hubContext;
     private readonly IConfiguration _config;
     private readonly ILogger<RoomHub> _logger;
 
@@ -30,12 +31,14 @@ public sealed class RoomHub : Hub
         RoomRepository rooms,
         ActivityRepository activities,
         RoomRuntimeManager runtime,
+        IHubContext<RoomHub> hubContext,
         IConfiguration config,
         ILogger<RoomHub> logger)
     {
         _rooms = rooms;
         _activities = activities;
         _runtime = runtime;
+        _hubContext = hubContext;
         _config = config;
         _logger = logger;
     }
@@ -121,8 +124,15 @@ public sealed class RoomHub : Hub
 
         await BroadcastParticipantsAsync(roomId);
 
-        // Send current whiteboard & active game state to the reconnecting/joining viewer.
+        // Send current whiteboard, challenge, date night, achievements, and active game state.
         await Clients.Caller.SendAsync("WhiteboardSynced", _runtime.GetWhiteboard(roomId));
+        if (_runtime.ActiveChallenges.TryGetValue(roomId, out var challenge))
+            await Clients.Caller.SendAsync("ChallengeUpdated", challenge);
+        if (_runtime.ActiveDateNights.TryGetValue(roomId, out var dateNight))
+            await Clients.Caller.SendAsync("DateNightUpdated", dateNight);
+        await Clients.Caller.SendAsync("AchievementsUpdated", _runtime.GetRoomBadges(roomId));
+        if (_runtime.ScheduledSecrets.TryGetValue(roomId, out var secrets))
+            await Clients.Caller.SendAsync("ScheduledSecretsUpdated", secrets.Values.ToList());
         if (_runtime.ActiveGames.TryGetValue(roomId, out var gameObj))
         {
             await SendGameStateToSingleAsync(Context.ConnectionId, ctx.Participant.ParticipantId, gameObj);
@@ -440,6 +450,281 @@ public sealed class RoomHub : Hub
         });
     }
 
+    public async Task SendScheduledSecret(string content, int delaySeconds)
+    {
+        var member = await RequireApprovedMemberAsync();
+        if (member is null) return;
+
+        string cleanText = InputValidator.SanitizeChatText(content, 500);
+        if (string.IsNullOrWhiteSpace(cleanText)) return;
+
+        int safeDelay = Math.Clamp(delaySeconds, 5, 3600);
+        var messageId = Guid.NewGuid();
+        var revealAt = DateTime.UtcNow.AddSeconds(safeDelay);
+        var roomId = member.Room.RoomId;
+
+        var msg = new ChatMessageRecord
+        {
+            MessageId = messageId,
+            RoomId = roomId,
+            ParticipantId = member.Participant.ParticipantId,
+            SenderName = member.Participant.DisplayName,
+            SenderAvatarColor = member.Participant.AvatarColor,
+            SenderAvatarEmoji = member.Participant.AvatarEmoji,
+            MessageType = "Surprise",
+            Content = cleanText,
+            IsRevealed = false,
+            CreatedAtUtc = DateTime.UtcNow
+        };
+
+        await _activities.InsertChatMessageAsync(msg);
+        var roomSecrets = _runtime.ScheduledSecrets.GetOrAdd(roomId, _ => new());
+        roomSecrets[messageId] = new ScheduledSecretInfo(messageId, revealAt, member.Participant.DisplayName);
+
+        await Clients.Group(GroupName(roomId)).SendAsync("ChatMessageReceived", msg);
+        await Clients.Group(GroupName(roomId)).SendAsync("ScheduledSecretsUpdated", roomSecrets.Values.ToList());
+
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(TimeSpan.FromSeconds(safeDelay));
+            if (!_runtime.ScheduledSecrets.TryGetValue(roomId, out var map) || !map.TryRemove(messageId, out var info))
+                return;
+            try
+            {
+                await _activities.RevealSurpriseMessageAsync(roomId, messageId);
+                await _hubContext.Clients.Group(roomId.ToString()).SendAsync("SurpriseRevealed", new
+                {
+                    messageId,
+                    revealedBy = "Scheduled Timer"
+                });
+                await _hubContext.Clients.Group(roomId.ToString()).SendAsync("ScheduledSecretsUpdated", map.Values.ToList());
+                await _hubContext.Clients.Group(roomId.ToString()).SendAsync("CelebrationTriggered", new
+                {
+                    title = "Secret Unlocked!",
+                    subtitle = $"{info.SenderName}'s scheduled note is now revealed"
+                });
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Room may have closed before scheduled secret revealed.");
+            }
+        });
+    }
+
+    // ------------------------------------------------------------------------
+    // ROULETTE, CHALLENGES, DATE NIGHTS & ACHIEVEMENT BADGES
+    // ------------------------------------------------------------------------
+
+    public async Task SpinGameRoulette()
+    {
+        var host = await RequireHostAsync();
+        if (host is null) return;
+
+        var roomId = host.Room.RoomId;
+        var approved = await _rooms.GetParticipantsAsync(roomId, ParticipantStatuses.Approved);
+
+        // Build ordered pool (skip 2+-player-only games when solo so auto-launch always works).
+        var orderedPool = new List<string>
+        {
+            GameTypes.Uno, GameTypes.TicTacToe, GameTypes.Memory, GameTypes.Reaction,
+            GameTypes.Story, GameTypes.TruthOrDare, GameTypes.WouldYouRather,
+            GameTypes.NeverHaveIEver, GameTypes.CoupleQuiz, GameTypes.Friendship,
+            GameTypes.Trivia, GameTypes.Song, GameTypes.Pictionary, GameTypes.Charades
+        };
+        if (approved.Count < 2)
+            orderedPool = orderedPool.Where(g => g != GameTypes.Uno && g != GameTypes.TicTacToe).ToList();
+
+        int pickedIndex = System.Security.Cryptography.RandomNumberGenerator.GetInt32(orderedPool.Count);
+        string picked = orderedPool[pickedIndex];
+        double sliceAngle = 360.0 / orderedPool.Count;
+        // Rotate wheel so the top pointer (0 deg) lands right inside the chosen slice center after 5 full spins.
+        double targetAngle = 360.0 * 5 + (360.0 - (pickedIndex * sliceAngle + sliceAngle / 2.0));
+
+        await _hubContext.Clients.Group(roomId.ToString()).SendAsync("RouletteSpun", new
+        {
+            pool = orderedPool,
+            pickedIndex,
+            pickedGame = picked,
+            spinDegrees = Math.Round(targetAngle, 2),
+            spunBy = host.Participant.DisplayName,
+            autoLaunchMs = 4200
+        });
+
+        // Automatically launch the landed game for everyone once the wheel stops spinning.
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(4400);
+            try
+            {
+                await LaunchGameInternalAsync(roomId, picked);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Roulette auto-launch skipped (room may have closed).");
+            }
+        });
+    }
+
+    private async Task LaunchGameInternalAsync(Guid roomId, string norm)
+    {
+        var approved = (await _rooms.GetParticipantsAsync(roomId, ParticipantStatuses.Approved))
+            .Select(p => (p.ParticipantId, p.DisplayName))
+            .ToList();
+        if (approved.Count == 0) return;
+
+        if ((norm == GameTypes.Uno || norm == GameTypes.TicTacToe) && approved.Count < 2)
+            norm = GameTypes.Trivia;
+
+        object engine;
+        switch (norm)
+        {
+            case GameTypes.Uno:
+                engine = new UnoGameEngine(approved);
+                break;
+            case GameTypes.TicTacToe:
+                engine = new TicTacToeEngine(approved[0].ParticipantId, approved[0].DisplayName, approved[1].ParticipantId, approved[1].DisplayName);
+                break;
+            case GameTypes.Memory:
+                engine = new MemoryMatchEngine(approved, approved.Count > 2 ? 10 : 8);
+                break;
+            case GameTypes.Reaction:
+                engine = new ReactionChallengeEngine(approved);
+                break;
+            case GameTypes.Story:
+                engine = new CollaborativeStoryEngine(approved);
+                break;
+            default:
+                var prompts = await _activities.GetPromptsByTypeAsync(norm);
+                engine = new PartyGameEngine(norm, prompts, approved);
+                break;
+        }
+
+        _runtime.ActiveGames[roomId] = engine;
+        await _rooms.UpdateRoomStateAsync(roomId, currentMode: RoomModes.Game, activeGameType: norm);
+        await _hubContext.Clients.Group(roomId.ToString()).SendAsync("RoomModeChanged", new { mode = RoomModes.Game, gameType = norm });
+
+        if (engine is UnoGameEngine uno)
+        {
+            foreach (var pid in uno.GetAllPlayerIds())
+            {
+                var conns = _runtime.GetConnectionIdsForParticipant(pid);
+                if (conns.Count > 0)
+                    await _hubContext.Clients.Clients(conns).SendAsync("GameStateUpdated", uno.GetViewForPlayer(pid));
+            }
+        }
+        else if (engine is PartyGameEngine party)
+        {
+            foreach (var pid in party.GetAllPlayerIds())
+            {
+                var conns = _runtime.GetConnectionIdsForParticipant(pid);
+                if (conns.Count > 0)
+                    await _hubContext.Clients.Clients(conns).SendAsync("GameStateUpdated", party.GetViewForPlayer(pid));
+            }
+        }
+        else if (engine is TicTacToeEngine ttt)
+        {
+            await _hubContext.Clients.Group(roomId.ToString()).SendAsync("GameStateUpdated", ttt.State);
+        }
+        else if (engine is MemoryMatchEngine mem)
+        {
+            await _hubContext.Clients.Group(roomId.ToString()).SendAsync("GameStateUpdated", mem.GetState());
+        }
+        else if (engine is ReactionChallengeEngine rx)
+        {
+            await _hubContext.Clients.Group(roomId.ToString()).SendAsync("GameStateUpdated", rx.GetState());
+        }
+        else if (engine is CollaborativeStoryEngine st)
+        {
+            await _hubContext.Clients.Group(roomId.ToString()).SendAsync("GameStateUpdated", st.GetState());
+        }
+    }
+
+    public async Task SetRoomChallenge(string title, string description, string category = "group", int points = 50)
+    {
+        var member = await RequireApprovedMemberAsync();
+        if (member is null) return;
+        string cleanTitle = InputValidator.SanitizeChatText(title, 80);
+        string cleanDesc = InputValidator.SanitizeChatText(description, 220);
+        if (string.IsNullOrWhiteSpace(cleanTitle)) return;
+
+        var ch = new RoomChallenge(
+            Guid.NewGuid().ToString("N")[..8],
+            cleanTitle,
+            string.IsNullOrWhiteSpace(cleanDesc) ? cleanTitle : cleanDesc,
+            category is "couple" or "group" or "surprise" ? category : "group",
+            Math.Clamp(points, 10, 200),
+            member.Participant.DisplayName,
+            DateTime.UtcNow,
+            new List<string>()
+        );
+        _runtime.ActiveChallenges[member.Room.RoomId] = ch;
+        await Clients.Group(GroupName(member.Room.RoomId)).SendAsync("ChallengeUpdated", ch);
+    }
+
+    public async Task CompleteChallenge()
+    {
+        var member = await RequireApprovedMemberAsync();
+        if (member is null) return;
+        if (!_runtime.ActiveChallenges.TryGetValue(member.Room.RoomId, out var ch)) return;
+
+        bool alreadyDone;
+        RoomChallenge updated;
+        lock (_runtime.GetRoomLock(member.Room.RoomId))
+        {
+            alreadyDone = ch.CompletedBy.Contains(member.Participant.DisplayName, StringComparer.OrdinalIgnoreCase);
+            if (!alreadyDone)
+            {
+                ch.CompletedBy.Add(member.Participant.DisplayName);
+            }
+            updated = ch;
+        }
+
+        if (!alreadyDone)
+        {
+            await _rooms.AddScoreAsync(member.Room.RoomId, member.Participant.ParticipantId, ch.Points);
+            await TryAwardBadgeAsync(member.Room.RoomId, member.Participant.ParticipantId, member.Participant.DisplayName, "Challenger");
+            await BroadcastParticipantsAsync(member.Room.RoomId);
+            await Clients.Group(GroupName(member.Room.RoomId)).SendAsync("ChallengeUpdated", updated);
+            await Clients.Group(GroupName(member.Room.RoomId)).SendAsync("CelebrationTriggered", new
+            {
+                title = "Challenge Complete!",
+                subtitle = $"{member.Participant.DisplayName} completed \"{ch.Title}\" (+{ch.Points} pts)"
+            });
+        }
+    }
+
+    public async Task SetDateNightActivity(string id, string title, string description, string suggestedTheme)
+    {
+        var host = await RequireHostAsync();
+        if (host is null) return;
+        var normTheme = RoomThemes.Normalize(suggestedTheme);
+        var activity = new DateNightActivity(
+            InputValidator.SanitizeChatText(id, 40),
+            InputValidator.SanitizeChatText(title, 80),
+            InputValidator.SanitizeChatText(description, 220),
+            normTheme,
+            host.Participant.DisplayName
+        );
+        _runtime.ActiveDateNights[host.Room.RoomId] = activity;
+        await _rooms.UpdateRoomStateAsync(host.Room.RoomId, theme: normTheme);
+        await TryAwardBadgeAsync(host.Room.RoomId, host.Participant.ParticipantId, host.Participant.DisplayName, "Date Host");
+        await Clients.Group(GroupName(host.Room.RoomId)).SendAsync("ThemeChanged", normTheme);
+        await Clients.Group(GroupName(host.Room.RoomId)).SendAsync("DateNightUpdated", activity);
+    }
+
+    private async Task TryAwardBadgeAsync(Guid roomId, Guid participantId, string displayName, string badge)
+    {
+        if (_runtime.AwardBadge(roomId, participantId, badge))
+        {
+            await Clients.Group(GroupName(roomId)).SendAsync("AchievementsUpdated", _runtime.GetRoomBadges(roomId));
+            await Clients.Group(GroupName(roomId)).SendAsync("CelebrationTriggered", new
+            {
+                title = "Badge Unlocked",
+                subtitle = $"{displayName} earned {badge}"
+            });
+        }
+    }
+
     // ------------------------------------------------------------------------
     // COLLABORATIVE WHITEBOARD, PLAYLIST & POLLS
     // ------------------------------------------------------------------------
@@ -585,7 +870,7 @@ public sealed class RoomHub : Hub
             .Select(p => (p.ParticipantId, p.DisplayName))
             .ToList();
 
-        if ((norm == GameTypes.Prisma || norm == GameTypes.TicTacToe) && approved.Count < 2)
+        if ((norm == GameTypes.Uno || norm == GameTypes.TicTacToe) && approved.Count < 2)
         {
             await Clients.Caller.SendAsync("ActionError", "Invite at least one friend to start this multiplayer game!");
             return;
@@ -594,14 +879,20 @@ public sealed class RoomHub : Hub
         object engine;
         switch (norm)
         {
-            case GameTypes.Prisma:
-                engine = new PrismaGameEngine(approved);
+            case GameTypes.Uno:
+                engine = new UnoGameEngine(approved);
                 break;
             case GameTypes.TicTacToe:
                 engine = new TicTacToeEngine(approved[0].ParticipantId, approved[0].DisplayName, approved[1].ParticipantId, approved[1].DisplayName);
                 break;
             case GameTypes.Memory:
                 engine = new MemoryMatchEngine(approved, approved.Count > 2 ? 10 : 8);
+                break;
+            case GameTypes.Reaction:
+                engine = new ReactionChallengeEngine(approved);
+                break;
+            case GameTypes.Story:
+                engine = new CollaborativeStoryEngine(approved);
                 break;
             default:
                 var prompts = await _activities.GetPromptsByTypeAsync(norm);
@@ -627,30 +918,41 @@ public sealed class RoomHub : Hub
         }
 
         bool needsMismatchTimer = false;
+        int memoryTimerGen = 0;
+        bool needsReactionTimer = false;
+        int reactionDelayMs = 0;
+        int reactionTimerGen = 0;
         int scoreDelta = 0;
         Guid? scoreTarget = null;
+        string? badgeToAward = null;
+        string? celebrationTitle = null;
+        string? celebrationSubtitle = null;
 
         lock (_runtime.GetRoomLock(member.Room.RoomId))
         {
             switch (engine)
             {
-                case PrismaGameEngine prisma:
-                    var pRes = action switch
+                case UnoGameEngine uno:
+                    var uRes = action switch
                     {
-                        "play" => prisma.PlayCard(member.Participant.ParticipantId, payloadA ?? "", payloadB),
-                        "draw" => prisma.DrawCard(member.Participant.ParticipantId),
-                        "challenge" => prisma.ChallengeWild4(member.Participant.ParticipantId),
-                        "uno" => prisma.DeclareUno(member.Participant.ParticipantId),
-                        "catchUno" => Guid.TryParse(payloadA, out var tid) ? prisma.CatchUno(member.Participant.ParticipantId, tid) : (Ok: false, Error: (string?)"Invalid target."),
-                        "rematch" when member.Participant.IsHost => DoPrismaRematch(prisma),
-                        _ => (Ok: false, Error: (string?)"Unsupported PRISMA action.")
+                        "play" => uno.PlayCard(member.Participant.ParticipantId, payloadA ?? "", payloadB),
+                        "draw" => uno.DrawCard(member.Participant.ParticipantId),
+                        "pass" => uno.PassTurn(member.Participant.ParticipantId),
+                        "challenge" => uno.ChallengeWild4(member.Participant.ParticipantId),
+                        "uno" => uno.DeclareUno(member.Participant.ParticipantId),
+                        "catchUno" => Guid.TryParse(payloadA, out var tid) ? uno.CatchUno(member.Participant.ParticipantId, tid) : (Ok: false, Error: (string?)"Invalid target."),
+                        "rematch" when member.Participant.IsHost => DoUnoRematch(uno),
+                        _ => (Ok: false, Error: (string?)"Unsupported UNO action.")
                     };
-                    if (!pRes.Ok) { _ = Clients.Caller.SendAsync("ActionError", pRes.Error); return; }
-                    var pView = prisma.GetViewForPlayer(member.Participant.ParticipantId);
-                    if (pView.Phase == "RoundOver" && pView.WinnerParticipantId.HasValue)
+                    if (!uRes.Ok) { _ = Clients.Caller.SendAsync("ActionError", uRes.Error); return; }
+                    var uView = uno.GetViewForPlayer(member.Participant.ParticipantId);
+                    if (uView.Phase == "RoundOver" && uView.WinnerParticipantId.HasValue)
                     {
-                        scoreTarget = pView.WinnerParticipantId;
-                        scoreDelta = Math.Max(50, pView.WinningPoints);
+                        scoreTarget = uView.WinnerParticipantId;
+                        scoreDelta = Math.Max(50, uView.WinningPoints);
+                        badgeToAward = "UNO Champion";
+                        celebrationTitle = $"{uView.WinnerName} Won UNO!";
+                        celebrationSubtitle = $"+{scoreDelta} pts awarded";
                     }
                     break;
 
@@ -659,7 +961,14 @@ public sealed class RoomHub : Hub
                     {
                         var r = ttt.MakeMove(member.Participant.ParticipantId, cell);
                         if (!r.Ok) { _ = Clients.Caller.SendAsync("ActionError", r.Error); return; }
-                        if (ttt.State.WinnerId.HasValue) { scoreTarget = ttt.State.WinnerId; scoreDelta = 50; }
+                        if (ttt.State.WinnerId.HasValue)
+                        {
+                            scoreTarget = ttt.State.WinnerId;
+                            scoreDelta = 50;
+                            badgeToAward = "Grid Master";
+                            celebrationTitle = $"{ttt.State.WinnerName} Won!";
+                            celebrationSubtitle = "+50 pts awarded";
+                        }
                     }
                     else if (action == "rematch" && member.Participant.IsHost)
                     {
@@ -673,7 +982,58 @@ public sealed class RoomHub : Hub
                         var r = mem.FlipCard(member.Participant.ParticipantId, idx);
                         if (!r.Ok) { _ = Clients.Caller.SendAsync("ActionError", r.Error); return; }
                         needsMismatchTimer = r.MismatchNeedsDelay;
+                        memoryTimerGen = r.TimerGeneration;
                         if (r.ScoredPair && r.ScorerId.HasValue) { scoreTarget = r.ScorerId; scoreDelta = 25; }
+                        var ms = mem.GetState();
+                        if (ms.IsComplete)
+                        {
+                            badgeToAward = "Memory Master";
+                            celebrationTitle = "Board Cleared!";
+                            celebrationSubtitle = ms.IsTie ? $"Tie: {ms.WinnerName}" : $"{ms.WinnerName} wins!";
+                        }
+                    }
+                    else if (action == "rematch" && member.Participant.IsHost)
+                    {
+                        mem.Reset();
+                    }
+                    break;
+
+                case ReactionChallengeEngine rx:
+                    if (action == "start" && member.Participant.IsHost)
+                    {
+                        var (delay, gen) = rx.BeginCountdown();
+                        needsReactionTimer = true;
+                        reactionDelayMs = delay;
+                        reactionTimerGen = gen;
+                    }
+                    else if (action == "tap")
+                    {
+                        var r = rx.Tap(member.Participant.ParticipantId);
+                        if (!r.Ok) { _ = Clients.Caller.SendAsync("ActionError", r.Error); return; }
+                        if (r.ScoredWin && r.WinnerId.HasValue)
+                        {
+                            scoreTarget = r.WinnerId;
+                            scoreDelta = 100;
+                            badgeToAward = "Lightning Reflex";
+                            var rs = rx.GetState();
+                            celebrationTitle = $"{rs.WinnerName} Fastest!";
+                            celebrationSubtitle = $"{rs.WinnerMs} ms reaction";
+                        }
+                    }
+                    break;
+
+                case CollaborativeStoryEngine story:
+                    if (action == "addLine")
+                    {
+                        var r = story.AddLine(member.Participant.ParticipantId, payloadA ?? "");
+                        if (!r.Ok) { _ = Clients.Caller.SendAsync("ActionError", r.Error); return; }
+                        scoreTarget = member.Participant.ParticipantId;
+                        scoreDelta = 15;
+                        badgeToAward = "Storyteller";
+                    }
+                    else if (action == "newStory" && member.Participant.IsHost)
+                    {
+                        story.NewStory();
                     }
                     break;
 
@@ -682,7 +1042,49 @@ public sealed class RoomHub : Hub
                     {
                         var r = party.SubmitResponse(member.Participant.ParticipantId, payloadA ?? "");
                         if (!r.Ok) { _ = Clients.Caller.SendAsync("ActionError", r.Error); return; }
-                        if (r.PointsAwarded > 0) { scoreTarget = member.Participant.ParticipantId; scoreDelta = r.PointsAwarded; }
+                        if (r.PointsAwarded > 0)
+                        {
+                            scoreTarget = member.Participant.ParticipantId;
+                            scoreDelta = r.PointsAwarded;
+                            badgeToAward = party.GameType switch
+                            {
+                                "trivia" => "Trivia Whiz",
+                                "song" => "Music Buff",
+                                "pictionary" => "Sharp Eye",
+                                _ => "Party Star"
+                            };
+                        }
+                    }
+                    else if (action == "choose" && party.GameType == GameTypes.TruthOrDare)
+                    {
+                        var r = party.ChooseTruthOrDare(member.Participant.ParticipantId, payloadA ?? "truth");
+                        if (!r.Ok) { _ = Clients.Caller.SendAsync("ActionError", r.Error); return; }
+                    }
+                    else if (action == "complete" && party.GameType == GameTypes.TruthOrDare)
+                    {
+                        var r = party.CompleteTruthOrDare(member.Participant.ParticipantId, true);
+                        if (!r.Ok) { _ = Clients.Caller.SendAsync("ActionError", r.Error); return; }
+                        if (r.PointsAwarded > 0 && r.ScorerId.HasValue)
+                        {
+                            scoreTarget = r.ScorerId.Value;
+                            scoreDelta = r.PointsAwarded;
+                            badgeToAward = "Brave Soul";
+                            celebrationTitle = "Completed!";
+                            celebrationSubtitle = $"+{r.PointsAwarded} pts awarded";
+                        }
+                    }
+                    else if (action == "skip" && party.GameType == GameTypes.TruthOrDare)
+                    {
+                        var r = party.CompleteTruthOrDare(member.Participant.ParticipantId, false);
+                        if (!r.Ok) { _ = Clients.Caller.SendAsync("ActionError", r.Error); return; }
+                    }
+                    else if (action == "pickPlayer" && member.Participant.IsHost && Guid.TryParse(payloadA, out var nextActorId))
+                    {
+                        party.SelectActor(nextActorId);
+                    }
+                    else if (action == "filter" && member.Participant.IsHost)
+                    {
+                        party.SetFilter(payloadA, payloadB);
                     }
                     else if (action == "next" && (member.Participant.IsHost || party.CurrentActor.Id == member.Participant.ParticipantId))
                     {
@@ -699,7 +1101,20 @@ public sealed class RoomHub : Hub
         if (scoreTarget.HasValue && scoreDelta > 0)
         {
             await _rooms.AddScoreAsync(member.Room.RoomId, scoreTarget.Value, scoreDelta);
+            if (!string.IsNullOrEmpty(badgeToAward))
+            {
+                await TryAwardBadgeAsync(member.Room.RoomId, scoreTarget.Value, member.Participant.DisplayName, badgeToAward);
+            }
             await BroadcastParticipantsAsync(member.Room.RoomId);
+        }
+
+        if (!string.IsNullOrEmpty(celebrationTitle))
+        {
+            await Clients.Group(GroupName(member.Room.RoomId)).SendAsync("CelebrationTriggered", new
+            {
+                title = celebrationTitle,
+                subtitle = celebrationSubtitle ?? ""
+            });
         }
 
         await BroadcastGameStateAsync(member.Room.RoomId, engine);
@@ -707,30 +1122,58 @@ public sealed class RoomHub : Hub
         if (needsMismatchTimer && engine is MemoryMatchEngine memEngine)
         {
             var roomId = member.Room.RoomId;
+            var gen = memoryTimerGen;
             _ = Task.Run(async () =>
             {
                 await Task.Delay(950);
-                lock (_runtime.GetRoomLock(roomId)) { memEngine.ResolveMismatch(); }
-                await BroadcastGameStateAsync(roomId, memEngine);
+                bool resolved;
+                MemoryMatchEngine.MemoryPublicState? state = null;
+                lock (_runtime.GetRoomLock(roomId))
+                {
+                    resolved = memEngine.ResolveMismatch(gen);
+                    if (resolved) state = memEngine.GetState();
+                }
+                if (resolved && state is not null)
+                    await _hubContext.Clients.Group(roomId.ToString()).SendAsync("GameStateUpdated", state);
+            });
+        }
+
+        if (needsReactionTimer && engine is ReactionChallengeEngine rxEngine)
+        {
+            var roomId = member.Room.RoomId;
+            var gen = reactionTimerGen;
+            var delay = reactionDelayMs;
+            _ = Task.Run(async () =>
+            {
+                await Task.Delay(delay);
+                bool triggered;
+                ReactionChallengeEngine.ReactionState? state = null;
+                lock (_runtime.GetRoomLock(roomId))
+                {
+                    triggered = rxEngine.TriggerGo(gen);
+                    if (triggered) state = rxEngine.GetState();
+                }
+                if (triggered && state is not null)
+                    await _hubContext.Clients.Group(roomId.ToString()).SendAsync("GameStateUpdated", state);
             });
         }
     }
 
-    private static (bool Ok, string? Error) DoPrismaRematch(PrismaGameEngine prisma)
+    private static (bool Ok, string? Error) DoUnoRematch(UnoGameEngine uno)
     {
-        prisma.DealNewRound();
+        uno.DealNewRound();
         return (true, null);
     }
 
     private async Task BroadcastGameStateAsync(Guid roomId, object engine)
     {
-        if (engine is PrismaGameEngine prisma)
+        if (engine is UnoGameEngine uno)
         {
-            foreach (var pid in prisma.GetAllPlayerIds())
+            foreach (var pid in uno.GetAllPlayerIds())
             {
                 var conns = _runtime.GetConnectionIdsForParticipant(pid);
                 if (conns.Count > 0)
-                    await Clients.Clients(conns).SendAsync("GameStateUpdated", prisma.GetViewForPlayer(pid));
+                    await Clients.Clients(conns).SendAsync("GameStateUpdated", uno.GetViewForPlayer(pid));
             }
         }
         else if (engine is PartyGameEngine party)
@@ -750,16 +1193,26 @@ public sealed class RoomHub : Hub
         {
             await Clients.Group(GroupName(roomId)).SendAsync("GameStateUpdated", mem.GetState());
         }
+        else if (engine is ReactionChallengeEngine rx)
+        {
+            await Clients.Group(GroupName(roomId)).SendAsync("GameStateUpdated", rx.GetState());
+        }
+        else if (engine is CollaborativeStoryEngine st)
+        {
+            await Clients.Group(GroupName(roomId)).SendAsync("GameStateUpdated", st.GetState());
+        }
     }
 
     private async Task SendGameStateToSingleAsync(string connectionId, Guid participantId, object engine)
     {
         object payload = engine switch
         {
-            PrismaGameEngine p => p.GetViewForPlayer(participantId),
+            UnoGameEngine u => u.GetViewForPlayer(participantId),
             PartyGameEngine g => g.GetViewForPlayer(participantId),
             TicTacToeEngine t => t.State,
             MemoryMatchEngine m => m.GetState(),
+            ReactionChallengeEngine r => r.GetState(),
+            CollaborativeStoryEngine s => s.GetState(),
             _ => new { }
         };
         await Clients.Client(connectionId).SendAsync("GameStateUpdated", payload);

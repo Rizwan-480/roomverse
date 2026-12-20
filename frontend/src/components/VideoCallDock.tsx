@@ -18,6 +18,7 @@ import {
   Shrink,
   LayoutGrid,
   Move,
+  SwitchCamera,
 } from 'lucide-react';
 import type { Participant } from '../types/roomverse';
 import { IconGlyph } from './IconGlyph';
@@ -246,6 +247,8 @@ export function VideoCallDock({
   canFullscreen,
   onToggleCam,
   onToggleMic,
+  onSwitchCamera,
+  facingMode,
 }: {
   participants: Participant[];
   myParticipant: Participant;
@@ -258,6 +261,8 @@ export function VideoCallDock({
   canFullscreen: boolean;
   onToggleCam: () => void;
   onToggleMic: () => void;
+  onSwitchCamera?: () => void;
+  facingMode?: 'user' | 'environment';
 }) {
   const [collapsed, setCollapsed] = useState(false);
   const [expanded, setExpanded] = useState(false);
@@ -381,6 +386,18 @@ export function VideoCallDock({
               >
                 {camEnabled ? <Video size={13} /> : <VideoOff size={13} />}
               </button>
+              {camEnabled && onSwitchCamera && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={onSwitchCamera}
+                  title={facingMode === 'environment' ? 'Switch to front camera' : 'Switch to rear camera'}
+                  aria-label="Switch front or rear camera"
+                  style={{ padding: '4px 8px', minHeight: 28 }}
+                >
+                  <SwitchCamera size={13} />
+                </button>
+              )}
               <button
                 type="button"
                 className="btn btn-sm"

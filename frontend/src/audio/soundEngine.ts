@@ -56,6 +56,10 @@ class SoundEngine {
     this.playTone(320, 0.06, 'triangle', 0.05);
   }
 
+  playTick() {
+    this.playTone(980, 0.025, 'square', 0.028);
+  }
+
   playUnoAlert() {
     this.playTone(587.33, 0.12, 'triangle', 0.08);
     setTimeout(() => this.playTone(880, 0.22, 'triangle', 0.08), 100);

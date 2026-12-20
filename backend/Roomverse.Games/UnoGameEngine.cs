@@ -2,9 +2,9 @@ using System.Security.Cryptography;
 
 namespace Roomverse.Games;
 
-public sealed record PrismaCard(
+public sealed record UnoCard(
     string Id,
-    string Color,   // "crimson" | "amber" | "emerald" | "cobalt" | "wild"
+    string Color,   // "red" | "yellow" | "green" | "blue" | "wild"
     string Value    // "0"-"9" | "skip" | "reverse" | "draw2" | "wild" | "wild4"
 )
 {
@@ -16,7 +16,7 @@ public sealed record PrismaCard(
     };
 }
 
-public sealed class PrismaPlayerView
+public sealed class UnoPlayerView
 {
     public Guid ParticipantId { get; set; }
     public string DisplayName { get; set; } = string.Empty;
@@ -25,16 +25,19 @@ public sealed class PrismaPlayerView
     public int Score { get; set; }
 }
 
-public sealed class PrismaPublicState
+public sealed class UnoPublicState
 {
-    public string GameType => "prisma";
+    public string GameType => "uno";
     public string Phase { get; set; } = "Playing"; // Playing | RoundOver
-    public PrismaCard TopCard { get; set; } = new("", "crimson", "0");
-    public string ActiveColor { get; set; } = "crimson";
+    public UnoCard TopCard { get; set; } = new("", "red", "0");
+    public string ActiveColor { get; set; } = "red";
     public Guid CurrentTurnParticipantId { get; set; }
     public int Direction { get; set; } = 1; // 1 = clockwise, -1 = counter-clockwise
     public int DeckCount { get; set; }
+    public int DiscardCount { get; set; }
     public int PendingDrawCount { get; set; }
+    public bool HasDrawnThisTurn { get; set; }
+    public string? DrawnCardId { get; set; }
     public bool CanChallengeWild4 { get; set; }
     public Guid? Wild4AttackerId { get; set; }
     public Guid? Wild4VictimId { get; set; }
@@ -42,34 +45,43 @@ public sealed class PrismaPublicState
     public Guid? WinnerParticipantId { get; set; }
     public string? WinnerName { get; set; }
     public int WinningPoints { get; set; }
-    public List<PrismaPlayerView> Players { get; set; } = new();
+    public List<UnoPlayerView> Players { get; set; } = new();
     /// <summary>
     /// Private hand populated strictly for the single recipient player.
     /// </summary>
-    public List<PrismaCard> YourHand { get; set; } = new();
+    public List<UnoCard> YourHand { get; set; } = new();
 }
 
 /// <summary>
-/// Complete server-authoritative UNO-style ("PRISMA") card game engine.
-/// Enforces deck conservation, Fisher-Yates CSPRNG shuffle, turn order,
-/// 2-player Reverse-as-Skip, Wild Draw Four challenge legality, UNO call &
-/// penalty, automatic discard reshuffle, and official point scoring.
+/// Server-authoritative official UNO card game engine:
+/// - Standard 108-card deck (1×0, 2×1-9, 2×Skip, 2×Reverse, 2×Draw2 per color; 4×Wild, 4×Wild+4)
+/// - CSPRNG Fisher-Yates shuffle & automatic discard reshuffle
+/// - Official starting-card rules (never starts on Wild Draw Four)
+/// - 2-player Reverse-as-Skip rule
+/// - Official draw-one rule: drawn card may be played immediately or player may Pass
+/// - Wild Draw Four challenge legality (checks if attacker held matching color before playing)
+/// - UNO call & Catch penalty (+2 cards)
+/// - Official point scoring (0-9 face, Action = 20, Wild/Wild+4 = 50)
 /// </summary>
-public sealed class PrismaGameEngine
+public sealed class UnoGameEngine
 {
-    private static readonly string[] Colors = ["crimson", "amber", "emerald", "cobalt"];
-    private readonly List<PrismaCard> _drawPile = new();
-    private readonly List<PrismaCard> _discardPile = new();
+    private static readonly string[] Colors = ["red", "yellow", "green", "blue"];
+    private readonly List<UnoCard> _drawPile = new();
+    private readonly List<UnoCard> _discardPile = new();
     private readonly List<PlayerSlot> _players = new();
     private int _currentIndex;
     private int _direction = 1;
-    private string _activeColor = "crimson";
+    private string _activeColor = "red";
     private int _pendingDrawCount;
     private bool _phaseRoundOver;
     private Guid? _winnerId;
     private string? _winnerName;
     private int _winningPoints;
-    private string _lastAction = "Game started!";
+    private string _lastAction = "UNO game started!";
+
+    // Draw-one then play-or-pass state
+    private bool _hasDrawnThisTurn;
+    private string? _drawnCardId;
 
     // Wild Draw Four challenge tracking
     private bool _canChallengeWild4;
@@ -81,16 +93,16 @@ public sealed class PrismaGameEngine
     {
         public Guid Id { get; init; }
         public string Name { get; init; } = string.Empty;
-        public List<PrismaCard> Hand { get; } = new();
+        public List<UnoCard> Hand { get; } = new();
         public bool SaidUno { get; set; }
         public int Score { get; set; }
     }
 
-    public PrismaGameEngine(IEnumerable<(Guid Id, string Name)> participants)
+    public UnoGameEngine(IEnumerable<(Guid Id, string Name)> participants)
     {
         var list = participants.ToList();
         if (list.Count < 2)
-            throw new InvalidOperationException("PRISMA requires at least 2 players.");
+            throw new InvalidOperationException("UNO requires at least 2 players.");
 
         foreach (var (id, name) in list)
             _players.Add(new PlayerSlot { Id = id, Name = name });
@@ -109,10 +121,9 @@ public sealed class PrismaGameEngine
         _winnerId = null;
         _winnerName = null;
         _winningPoints = 0;
-        _canChallengeWild4 = false;
-        _wild4AttackerId = null;
-        _wild4VictimId = null;
-        _wild4WasIllegal = false;
+        _hasDrawnThisTurn = false;
+        _drawnCardId = null;
+        ClearWild4State();
 
         foreach (var p in _players)
         {
@@ -121,64 +132,98 @@ public sealed class PrismaGameEngine
             if (resetScores) p.Score = 0;
         }
 
-        // Standard 108-card deck: per color: one 0, two of 1-9, two Skip, two Reverse, two Draw2; plus 4 Wild, 4 Wild+4.
         int seq = 1;
         foreach (var color in Colors)
         {
-            _drawPile.Add(new PrismaCard($"c{seq++}", color, "0"));
+            _drawPile.Add(new UnoCard($"c{seq++}", color, "0"));
             for (int n = 1; n <= 9; n++)
             {
-                _drawPile.Add(new PrismaCard($"c{seq++}", color, n.ToString()));
-                _drawPile.Add(new PrismaCard($"c{seq++}", color, n.ToString()));
+                _drawPile.Add(new UnoCard($"c{seq++}", color, n.ToString()));
+                _drawPile.Add(new UnoCard($"c{seq++}", color, n.ToString()));
             }
             for (int k = 0; k < 2; k++)
             {
-                _drawPile.Add(new PrismaCard($"c{seq++}", color, "skip"));
-                _drawPile.Add(new PrismaCard($"c{seq++}", color, "reverse"));
-                _drawPile.Add(new PrismaCard($"c{seq++}", color, "draw2"));
+                _drawPile.Add(new UnoCard($"c{seq++}", color, "skip"));
+                _drawPile.Add(new UnoCard($"c{seq++}", color, "reverse"));
+                _drawPile.Add(new UnoCard($"c{seq++}", color, "draw2"));
             }
         }
         for (int w = 0; w < 4; w++)
         {
-            _drawPile.Add(new PrismaCard($"c{seq++}", "wild", "wild"));
-            _drawPile.Add(new PrismaCard($"c{seq++}", "wild", "wild4"));
+            _drawPile.Add(new UnoCard($"c{seq++}", "wild", "wild"));
+            _drawPile.Add(new UnoCard($"c{seq++}", "wild", "wild4"));
         }
 
         Shuffle(_drawPile);
 
-        // Deal 7 cards to each player.
+        // Deal 7 cards to each player round-robin.
         for (int r = 0; r < 7; r++)
         {
             foreach (var p in _players)
                 p.Hand.Add(DrawOneInternal());
         }
 
-        // Flip starting card (ensure it's a number card for a clean opening).
-        PrismaCard starter = DrawOneInternal();
+        // Flip starting card (official rule: never start on Wild Draw Four).
+        UnoCard starter = DrawOneInternal();
         int guard = 0;
-        while ((starter.Color == "wild" || starter.Value is "skip" or "reverse" or "draw2") && guard++ < 108)
+        while (starter.Value == "wild4" && guard++ < 108)
         {
             _drawPile.Insert(0, starter);
             Shuffle(_drawPile);
             starter = DrawOneInternal();
         }
         _discardPile.Add(starter);
-        _activeColor = starter.Color;
-        _lastAction = $"New round dealt! {_players[_currentIndex].Name} starts.";
+
+        if (starter.Color == "wild")
+        {
+            _activeColor = Colors[RandomNumberGenerator.GetInt32(Colors.Length)];
+            _lastAction = $"New UNO round! Opening Wild set to {_activeColor.ToUpperInvariant()}. {_players[_currentIndex].Name} goes first.";
+        }
+        else
+        {
+            _activeColor = starter.Color;
+            switch (starter.Value)
+            {
+                case "skip":
+                    var skipped = _players[_currentIndex].Name;
+                    AdvanceTurn(1);
+                    _lastAction = $"Opening Skip! {skipped} skipped — {_players[_currentIndex].Name} starts.";
+                    break;
+                case "reverse":
+                    _direction = -1;
+                    if (_players.Count > 2) AdvanceTurn(1);
+                    _lastAction = $"Opening Reverse! Turn direction flipped — {_players[_currentIndex].Name} starts.";
+                    break;
+                case "draw2":
+                    var first = _players[_currentIndex];
+                    first.Hand.Add(DrawOneInternal());
+                    first.Hand.Add(DrawOneInternal());
+                    AdvanceTurn(1);
+                    _lastAction = $"Opening +2! {first.Name} draws 2 — {_players[_currentIndex].Name} starts.";
+                    break;
+                default:
+                    _lastAction = $"New UNO round dealt! {_players[_currentIndex].Name} starts.";
+                    break;
+            }
+        }
     }
 
-    public PrismaCard TopCard => _discardPile[^1];
+    public UnoCard TopCard => _discardPile[^1];
 
     public (bool Ok, string? Error) PlayCard(Guid playerId, string cardId, string? chosenColor = null)
     {
         if (_phaseRoundOver) return (false, "Round is over. Start a rematch!");
-        if (_canChallengeWild4) return (false, "Resolve the Wild +4 challenge or draw first.");
+        if (_canChallengeWild4) return (false, "Resolve the Wild +4 challenge or accept and draw first.");
 
         var player = _players[_currentIndex];
         if (player.Id != playerId) return (false, "It's not your turn.");
 
         var card = player.Hand.FirstOrDefault(c => c.Id == cardId);
         if (card is null) return (false, "You don't hold that card.");
+
+        // If player already drew a card this turn, only the drawn card may be played.
+        if (_hasDrawnThisTurn && card.Id != _drawnCardId)
+            return (false, "After drawing, you can only play the card you just drew or click Pass.");
 
         if (!IsCardPlayable(card))
             return (false, "That card does not match the active color or value.");
@@ -189,9 +234,9 @@ public sealed class PrismaGameEngine
 
         if (card.Color == "wild")
         {
-            var normColor = (chosenColor ?? string.Empty).Trim().ToLowerInvariant();
-            if (!Colors.Contains(normColor))
-                return (false, "Please choose a valid color (crimson, amber, emerald, or cobalt).");
+            var normColor = NormalizeColor(chosenColor);
+            if (normColor is null)
+                return (false, "Choose a valid color (red, yellow, green, or blue).");
             _activeColor = normColor;
         }
         else
@@ -201,12 +246,13 @@ public sealed class PrismaGameEngine
 
         player.Hand.Remove(card);
         _discardPile.Add(card);
+        _hasDrawnThisTurn = false;
+        _drawnCardId = null;
 
-        // Reset UNO flag if they have > 1 card.
         if (player.Hand.Count != 1)
             player.SaidUno = false;
 
-        // Check win condition!
+        // Check win condition.
         if (player.Hand.Count == 0)
         {
             _phaseRoundOver = true;
@@ -214,11 +260,10 @@ public sealed class PrismaGameEngine
             _winnerName = player.Name;
             _winningPoints = _players.Where(p => p.Id != player.Id).Sum(p => p.Hand.Sum(c => c.Points));
             player.Score += _winningPoints;
-            _lastAction = $"{player.Name} played their last card and WON (+{_winningPoints} pts)!";
+            _lastAction = $"{player.Name} played their last card and WON UNO (+{_winningPoints} pts)!";
             return (true, null);
         }
 
-        // Apply card action effects.
         switch (card.Value)
         {
             case "skip":
@@ -232,16 +277,15 @@ public sealed class PrismaGameEngine
                 _direction *= -1;
                 if (_players.Count == 2)
                 {
-                    // Official 2-player rule: Reverse acts as Skip!
                     AdvanceTurn(1);
                     var other = _players[_currentIndex].Name;
                     AdvanceTurn(1);
-                    _lastAction = $"{player.Name} reversed (skips {other} in 2-player mode)!";
+                    _lastAction = $"{player.Name} reversed (skips {other} in 2-player UNO)!";
                 }
                 else
                 {
                     AdvanceTurn(1);
-                    _lastAction = $"{player.Name} reversed the turn order!";
+                    _lastAction = $"{player.Name} reversed turn order!";
                 }
                 break;
 
@@ -252,7 +296,7 @@ public sealed class PrismaGameEngine
                 victim2.Hand.Add(DrawOneInternal());
                 victim2.SaidUno = false;
                 AdvanceTurn(1);
-                _lastAction = $"{player.Name} hit {victim2.Name} with +2 cards & skipped them!";
+                _lastAction = $"{player.Name} played +2 on {victim2.Name} (draws 2 & skipped)!";
                 break;
 
             case "wild4":
@@ -263,14 +307,14 @@ public sealed class PrismaGameEngine
                 _wild4VictimId = victim4.Id;
                 _wild4WasIllegal = hadMatchingColorBeforeWild4;
                 _pendingDrawCount = 4;
-                _lastAction = $"{player.Name} played Wild +4 → {_activeColor}! {victim4.Name} can Draw 4 or Challenge!";
+                _lastAction = $"{player.Name} played Wild +4 → {_activeColor.ToUpperInvariant()}! {victim4.Name} can Draw 4 or Challenge!";
                 break;
 
             default:
                 AdvanceTurn(1);
                 _lastAction = card.Color == "wild"
-                    ? $"{player.Name} played Wild and switched color to {_activeColor}!"
-                    : $"{player.Name} played {card.Color} {card.Value}.";
+                    ? $"{player.Name} played Wild and switched color to {_activeColor.ToUpperInvariant()}!"
+                    : $"{player.Name} played {card.Color.ToUpperInvariant()} {card.Value}.";
                 break;
         }
 
@@ -284,7 +328,7 @@ public sealed class PrismaGameEngine
         var player = _players[_currentIndex];
         if (player.Id != playerId) return (false, "It's not your turn.");
 
-        // If accepting a Wild +4 penalty without challenging:
+        // Accept Wild +4 penalty without challenging.
         if (_canChallengeWild4 && _wild4VictimId == playerId)
         {
             for (int i = 0; i < 4; i++) player.Hand.Add(DrawOneInternal());
@@ -295,11 +339,40 @@ public sealed class PrismaGameEngine
             return (true, null);
         }
 
+        if (_hasDrawnThisTurn)
+            return (false, "You already drew a card this turn. Play it or click Pass.");
+
         var drawn = DrawOneInternal();
         player.Hand.Add(drawn);
         player.SaidUno = false;
+
+        if (IsCardPlayable(drawn))
+        {
+            _hasDrawnThisTurn = true;
+            _drawnCardId = drawn.Id;
+            _lastAction = $"{player.Name} drew a card (playable — they may play it or Pass).";
+        }
+        else
+        {
+            _hasDrawnThisTurn = false;
+            _drawnCardId = null;
+            AdvanceTurn(1);
+            _lastAction = $"{player.Name} drew a card and passed.";
+        }
+        return (true, null);
+    }
+
+    public (bool Ok, string? Error) PassTurn(Guid playerId)
+    {
+        if (_phaseRoundOver) return (false, "Round is over.");
+        var player = _players[_currentIndex];
+        if (player.Id != playerId) return (false, "It's not your turn.");
+        if (!_hasDrawnThisTurn) return (false, "Draw a card before passing your turn.");
+
+        _hasDrawnThisTurn = false;
+        _drawnCardId = null;
         AdvanceTurn(1);
-        _lastAction = $"{player.Name} drew a card.";
+        _lastAction = $"{player.Name} kept their drawn card and passed.";
         return (true, null);
     }
 
@@ -313,7 +386,6 @@ public sealed class PrismaGameEngine
 
         if (_wild4WasIllegal)
         {
-            // Attacker was bluffing! Attacker draws 4 instead; victim takes their turn.
             for (int i = 0; i < 4; i++) attacker.Hand.Add(DrawOneInternal());
             attacker.SaidUno = false;
             _lastAction = $"CHALLENGE WON! {attacker.Name} had a matching color and draws 4 cards!";
@@ -321,10 +393,9 @@ public sealed class PrismaGameEngine
         }
         else
         {
-            // Attacker played legally! Challenger draws 6 and loses their turn.
             for (int i = 0; i < 6; i++) victim.Hand.Add(DrawOneInternal());
             victim.SaidUno = false;
-            _lastAction = $"CHALLENGE FAILED! Wild +4 was legal — {victim.Name} draws 6 cards!";
+            _lastAction = $"CHALLENGE FAILED! Wild +4 was legal — {victim.Name} draws 6 cards & loses turn!";
             ClearWild4State();
             AdvanceTurn(1);
         }
@@ -336,10 +407,10 @@ public sealed class PrismaGameEngine
     {
         var player = _players.FirstOrDefault(p => p.Id == playerId);
         if (player is null) return (false, "Player not in game.");
-        if (player.Hand.Count > 2) return (false, "You can only call PRISMA/UNO when down to 1 or 2 cards.");
+        if (player.Hand.Count > 2) return (false, "You can only call UNO when down to 1 or 2 cards.");
 
         player.SaidUno = true;
-        _lastAction = $"{player.Name} called PRISMA!";
+        _lastAction = $"{player.Name} called UNO!";
         return (true, null);
     }
 
@@ -353,14 +424,14 @@ public sealed class PrismaGameEngine
         target.Hand.Add(DrawOneInternal());
         target.Hand.Add(DrawOneInternal());
         var catcher = _players.FirstOrDefault(p => p.Id == catcherId);
-        _lastAction = $"{catcher?.Name ?? "Someone"} caught {target.Name} forgetting PRISMA (+2 penalty cards)!";
+        _lastAction = $"{catcher?.Name ?? "Someone"} caught {target.Name} forgetting UNO (+2 penalty cards)!";
         return (true, null);
     }
 
-    public PrismaPublicState GetViewForPlayer(Guid viewerParticipantId)
+    public UnoPublicState GetViewForPlayer(Guid viewerParticipantId)
     {
         var self = _players.FirstOrDefault(p => p.Id == viewerParticipantId);
-        return new PrismaPublicState
+        return new UnoPublicState
         {
             Phase = _phaseRoundOver ? "RoundOver" : "Playing",
             TopCard = TopCard,
@@ -368,7 +439,10 @@ public sealed class PrismaGameEngine
             CurrentTurnParticipantId = _players[_currentIndex].Id,
             Direction = _direction,
             DeckCount = _drawPile.Count,
+            DiscardCount = _discardPile.Count,
             PendingDrawCount = _pendingDrawCount,
+            HasDrawnThisTurn = _hasDrawnThisTurn,
+            DrawnCardId = _players[_currentIndex].Id == viewerParticipantId ? _drawnCardId : null,
             CanChallengeWild4 = _canChallengeWild4,
             Wild4AttackerId = _wild4AttackerId,
             Wild4VictimId = _wild4VictimId,
@@ -376,7 +450,7 @@ public sealed class PrismaGameEngine
             WinnerParticipantId = _winnerId,
             WinnerName = _winnerName,
             WinningPoints = _winningPoints,
-            Players = _players.Select(p => new PrismaPlayerView
+            Players = _players.Select(p => new UnoPlayerView
             {
                 ParticipantId = p.Id,
                 DisplayName = p.Name,
@@ -384,16 +458,29 @@ public sealed class PrismaGameEngine
                 SaidUno = p.SaidUno,
                 Score = p.Score
             }).ToList(),
-            YourHand = self is not null ? self.Hand.ToList() : new List<PrismaCard>()
+            YourHand = self is not null ? self.Hand.ToList() : new List<UnoCard>()
         };
     }
 
     public IReadOnlyList<Guid> GetAllPlayerIds() => _players.Select(p => p.Id).ToList();
 
-    private bool IsCardPlayable(PrismaCard card) =>
+    private bool IsCardPlayable(UnoCard card) =>
         card.Color == "wild" ||
         card.Color == _activeColor ||
         card.Value == TopCard.Value;
+
+    private static string? NormalizeColor(string? input)
+    {
+        var c = (input ?? string.Empty).Trim().ToLowerInvariant();
+        return c switch
+        {
+            "red" or "crimson" => "red",
+            "yellow" or "amber" => "yellow",
+            "green" or "emerald" => "green",
+            "blue" or "cobalt" => "blue",
+            _ => null
+        };
+    }
 
     private void ClearWild4State()
     {
@@ -410,7 +497,7 @@ public sealed class PrismaGameEngine
         _currentIndex = ((_currentIndex + _direction * steps) % n + n) % n;
     }
 
-    private PrismaCard DrawOneInternal()
+    private UnoCard DrawOneInternal()
     {
         if (_drawPile.Count == 0)
         {

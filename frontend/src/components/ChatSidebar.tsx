@@ -20,8 +20,10 @@ import {
   Check,
   Sparkles,
   Heart,
+  Clock,
+  Award,
 } from 'lucide-react';
-import type { ChatMessage, Participant, PlaylistItem, Poll } from '../types/roomverse';
+import type { ChatMessage, Participant, PlaylistItem, Poll, ScheduledSecretInfo } from '../types/roomverse';
 import { EmojiGifPicker } from './EmojiGifPicker';
 import { IconGlyph } from './IconGlyph';
 
@@ -44,9 +46,12 @@ export function ChatSidebar({
   playlist,
   polls,
   typingUsers,
+  achievements,
+  scheduledSecrets,
   activeTab,
   onTabChange,
   onSendChat,
+  onSendScheduledSecret,
   onTyping,
   onToggleReaction,
   onSendOverlay,
@@ -68,9 +73,12 @@ export function ChatSidebar({
   playlist: PlaylistItem[];
   polls: Poll[];
   typingUsers: string[];
+  achievements: Record<string, string[]>;
+  scheduledSecrets: ScheduledSecretInfo[];
   activeTab: 'chat' | 'playlist' | 'polls' | 'people';
   onTabChange: (tab: 'chat' | 'playlist' | 'polls' | 'people') => void;
   onSendChat: (content: string, type?: ChatMessage['messageType'], mediaRef?: string, replyId?: string, replySnippet?: string) => void;
+  onSendScheduledSecret: (content: string, delaySeconds: number) => void;
   onTyping: (typing: boolean) => void;
   onToggleReaction: (msgId: string, emoji: string) => void;
   onSendOverlay: (emoji: string) => void;
@@ -89,7 +97,15 @@ export function ChatSidebar({
   const [showPicker, setShowPicker] = useState(false);
   const [showGifts, setShowGifts] = useState(false);
   const [surpriseMode, setSurpriseMode] = useState(false);
+  const [secretDelaySec, setSecretDelaySec] = useState(0); // 0 = manual reveal, >0 = scheduled auto-reveal
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const endRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (scheduledSecrets.length === 0) return;
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [scheduledSecrets.length]);
 
   const [plTitle, setPlTitle] = useState('');
   const [plUrl, setPlUrl] = useState('');
@@ -103,16 +119,21 @@ export function ChatSidebar({
   function submitChat(e: React.FormEvent) {
     e.preventDefault();
     if (!text.trim()) return;
-    onSendChat(
-      text.trim(),
-      surpriseMode ? 'Surprise' : 'Text',
-      undefined,
-      replyTo?.messageId,
-      replyTo?.content.slice(0, 80)
-    );
+    if (surpriseMode && secretDelaySec > 0) {
+      onSendScheduledSecret(text.trim(), secretDelaySec);
+    } else {
+      onSendChat(
+        text.trim(),
+        surpriseMode ? 'Surprise' : 'Text',
+        undefined,
+        replyTo?.messageId,
+        replyTo?.content.slice(0, 80)
+      );
+    }
     setText('');
     setReplyTo(null);
     setSurpriseMode(false);
+    setSecretDelaySec(0);
     onTyping(false);
   }
 
@@ -166,11 +187,22 @@ export function ChatSidebar({
                   </div>
                 )}
 
-                {m.messageType === 'Surprise' && !m.isRevealed ? (
-                  <button type="button" className="btn btn-sm btn-primary" onClick={() => onRevealSurprise(m.messageId)}>
-                    <Sparkles size={13} /> Open Sealed Surprise Note
-                  </button>
-                ) : m.messageType === 'Gif' && m.mediaRef ? (
+                {m.messageType === 'Surprise' && !m.isRevealed ? (() => {
+                  const sched = scheduledSecrets.find((s) => s.messageId === m.messageId);
+                  if (sched) {
+                    const leftSec = Math.max(0, Math.ceil((new Date(sched.revealAtUtc).getTime() - nowMs) / 1000));
+                    return (
+                      <div className="pill pill-accent" style={{ alignSelf: 'flex-start' }}>
+                        <Clock size={12} /> Unlocks in {leftSec}s
+                      </div>
+                    );
+                  }
+                  return (
+                    <button type="button" className="btn btn-sm btn-primary" onClick={() => onRevealSurprise(m.messageId)}>
+                      <Sparkles size={13} /> Open Sealed Surprise Note
+                    </button>
+                  );
+                })() : m.messageType === 'Gif' && m.mediaRef ? (
                   <div style={{ borderRadius: 10, overflow: 'hidden', border: '1px solid var(--border-subtle)', background: '#09080c' }}>
                     <img src={m.mediaRef} alt={m.content || 'GIF'} style={{ display: 'block', width: '100%', maxHeight: 200, objectFit: 'cover' }} loading="lazy" />
                   </div>
@@ -275,6 +307,21 @@ export function ChatSidebar({
               <button type="button" className={`btn btn-sm ${surpriseMode ? 'btn-primary' : ''}`} onClick={() => setSurpriseMode(!surpriseMode)} title="Send sealed surprise note">
                 <Sparkles size={14} /> {surpriseMode ? 'Surprise On' : 'Surprise'}
               </button>
+              {surpriseMode && (
+                <select
+                  aria-label="Scheduled secret reveal delay"
+                  className="input"
+                  style={{ width: 92, padding: '4px 6px', fontSize: '0.72rem', minHeight: 34 }}
+                  value={secretDelaySec}
+                  onChange={(e) => setSecretDelaySec(Number(e.target.value))}
+                >
+                  <option value={0}>Manual</option>
+                  <option value={15}>15 sec</option>
+                  <option value={30}>30 sec</option>
+                  <option value={60}>1 min</option>
+                  <option value={300}>5 min</option>
+                </select>
+              )}
             </div>
             <div style={{ display: 'flex', gap: 6 }}>
               <input
@@ -423,6 +470,16 @@ export function ChatSidebar({
                 </div>
                 {p.isHost && <Shield size={14} color="var(--accent)" />}
               </div>
+
+              {(achievements[p.participantId]?.length ?? 0) > 0 && (
+                <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+                  {achievements[p.participantId].map((b) => (
+                    <span key={b} className="pill pill-accent" style={{ fontSize: '0.66rem', padding: '2px 7px' }}>
+                      <Award size={10} /> {b}
+                    </span>
+                  ))}
+                </div>
+              )}
 
               {isHost && !p.isHost && (
                 <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>

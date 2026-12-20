@@ -120,7 +120,7 @@ const EMOJI_CATEGORIES: { id: string; label: string; items: EmojiEntry[] }[] = [
       { char: '🎵', name: 'music note song' },
       { char: '🎶', name: 'notes melody' },
       { char: '🎤', name: 'microphone sing' },
-      { char: '🃏', name: 'card joker prisma uno' },
+      { char: '🃏', name: 'card joker uno' },
       { char: '🎲', name: 'dice board game' },
       { char: '🎨', name: 'art palette draw pictionary' },
       { char: '🎭', name: 'drama theater charades' },
