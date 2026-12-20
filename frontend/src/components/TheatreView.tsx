@@ -44,6 +44,7 @@ export function TheatreView({
     const el = videoRef.current;
     if (!el) return;
     el.srcObject = isHost ? localScreenStream : remoteScreenStream;
+    el.muted = isHost || muted || volume === 0;
     el.volume = isHost ? 0 : muted ? 0 : volume;
   }, [isHost, localScreenStream, remoteScreenStream, volume, muted]);
 
@@ -131,7 +132,7 @@ export function TheatreView({
     <div ref={stageRef} className="surface-card" style={{ padding: 12, display: 'flex', flexDirection: 'column', gap: 10, height: '100%', minHeight: 340 }}>
       <div style={{ position: 'relative', flex: 1, background: '#040307', borderRadius: 12, overflow: 'hidden', display: 'flex', alignItems: 'center', justifyContent: 'center', minHeight: 260 }}>
         {remoteScreenStream ? (
-          <video ref={videoRef} autoPlay playsInline style={{ width: '100%', height: '100%', objectFit: 'contain' }} />
+          <video ref={videoRef} autoPlay playsInline muted={muted || volume === 0} style={{ width: '100%', height: '100%', objectFit: 'contain' }} />
         ) : (
           <div style={{ textAlign: 'center', padding: 28 }}>
             <Radio size={38} strokeWidth={1.6} color="var(--accent)" />

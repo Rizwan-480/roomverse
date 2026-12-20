@@ -37,9 +37,11 @@ import { VideoCallDock } from './components/VideoCallDock';
 import { WhiteboardPanel } from './components/WhiteboardPanel';
 import { detectDeviceCapabilities } from './utils/capabilities';
 import {
+  MIC_VOICE_AUDIO_CONSTRAINTS,
   RAW_STEREO_AUDIO_CONSTRAINTS,
   applyHighBitrateAudioSender,
   applyRawMusicTrackHints,
+  applyVoiceMicTrackHints,
   preferHighQualityStereoOpus,
 } from './utils/webrtcAudio';
 import type {
@@ -111,6 +113,7 @@ export default function App() {
   const [localScreenStream, setLocalScreenStream] = useState<MediaStream | null>(null);
   const [remoteScreenStream, setRemoteScreenStream] = useState<MediaStream | null>(null);
   const [localCamStream, setLocalCamStream] = useState<MediaStream | null>(null);
+  const [localMicStream, setLocalMicStream] = useState<MediaStream | null>(null);
   const [camEnabled, setCamEnabled] = useState(false);
   const [micEnabled, setMicEnabled] = useState(false);
   const [remoteCamStreams, setRemoteCamStreams] = useState<Record<string, MediaStream>>({});
@@ -121,6 +124,7 @@ export default function App() {
   const callPeersRef = useRef<Map<string, RTCPeerConnection>>(new Map());
   const localScreenRef = useRef<MediaStream | null>(null);
   const localCamRef = useRef<MediaStream | null>(null);
+  const localMicRef = useRef<MediaStream | null>(null);
   const participantsRef = useRef<Participant[]>([]);
   const meRef = useRef<Participant | null>(null);
 
@@ -128,6 +132,7 @@ export default function App() {
   meRef.current = me;
   localScreenRef.current = localScreenStream;
   localCamRef.current = localCamStream;
+  localMicRef.current = localMicStream;
 
   function showToast(msg: string) {
     setToast(msg);
@@ -193,6 +198,7 @@ export default function App() {
   function cleanupAllMedia() {
     localScreenRef.current?.getTracks().forEach((t) => t.stop());
     localCamRef.current?.getTracks().forEach((t) => t.stop());
+    localMicRef.current?.getTracks().forEach((t) => t.stop());
     screenPeersRef.current.forEach((pc) => pc.close());
     callPeersRef.current.forEach((pc) => pc.close());
     screenPeersRef.current.clear();
@@ -200,6 +206,7 @@ export default function App() {
     setLocalScreenStream(null);
     setRemoteScreenStream(null);
     setLocalCamStream(null);
+    setLocalMicStream(null);
     setRemoteCamStreams({});
     setCamEnabled(false);
     setMicEnabled(false);
@@ -280,8 +287,7 @@ export default function App() {
     conn.on('HostMuteStateChanged', (data: { isMutedByHost: boolean; canUnmute: boolean }) => {
       setMe((prev) => (prev ? { ...prev, isMutedByHost: data.isMutedByHost, canUnmute: data.canUnmute } : prev));
       if (data.isMutedByHost) {
-        localCamRef.current?.getAudioTracks().forEach((t) => { t.enabled = false; });
-        setMicEnabled(false);
+        releaseLocalCallKind('mic');
         showToast('The host muted your microphone.');
       } else {
         showToast('The host permitted you to unmute.');
@@ -333,8 +339,8 @@ export default function App() {
       if (meRef.current?.isHost && localScreenRef.current) {
         await createAndSendOffer(conn, data.participantId, localScreenRef.current, 'screen');
       }
-      if (localCamRef.current) {
-        await createAndSendOffer(conn, data.participantId, localCamRef.current, 'call');
+      if (localMicRef.current || localCamRef.current) {
+        await syncCallPeerOffer(conn, data.participantId);
       }
     });
 
@@ -360,31 +366,30 @@ export default function App() {
 
       const payload = JSON.parse(sig.payloadJson);
       if (sig.signalType === 'offer') {
-        const tunedOffer: RTCSessionDescriptionInit = {
-          ...payload,
-          sdp: payload?.sdp ? preferHighQualityStereoOpus(payload.sdp) : payload?.sdp,
-        };
+        const tunedOffer: RTCSessionDescriptionInit = sig.channel === 'screen'
+          ? { ...payload, sdp: payload?.sdp ? preferHighQualityStereoOpus(payload.sdp) : payload?.sdp }
+          : payload;
         await pc.setRemoteDescription(new RTCSessionDescription(tunedOffer));
-        if (sig.channel === 'call' && localCamRef.current) {
-          localCamRef.current.getTracks().forEach((track) => {
-            if (!pc!.getSenders().some((s) => s.track === track)) pc!.addTrack(track, localCamRef.current!);
-          });
+        if (sig.channel === 'call') {
+          attachActiveLocalCallTracks(pc);
         }
         const answer = await pc.createAnswer();
-        const tunedAnswer: RTCSessionDescriptionInit = {
-          type: answer.type,
-          sdp: answer.sdp ? preferHighQualityStereoOpus(answer.sdp) : answer.sdp,
-        };
+        const tunedAnswer: RTCSessionDescriptionInit = sig.channel === 'screen'
+          ? { type: answer.type, sdp: answer.sdp ? preferHighQualityStereoOpus(answer.sdp) : answer.sdp }
+          : { type: answer.type, sdp: answer.sdp };
         await pc.setLocalDescription(tunedAnswer);
-        await applyHighBitrateAudioSender(pc);
+        if (sig.channel === 'screen') {
+          await applyHighBitrateAudioSender(pc);
+        }
         await conn.invoke('SendRtcSignal', sig.fromParticipantId, 'answer', JSON.stringify(tunedAnswer), sig.channel);
       } else if (sig.signalType === 'answer') {
-        const tunedAnswer: RTCSessionDescriptionInit = {
-          ...payload,
-          sdp: payload?.sdp ? preferHighQualityStereoOpus(payload.sdp) : payload?.sdp,
-        };
+        const tunedAnswer: RTCSessionDescriptionInit = sig.channel === 'screen'
+          ? { ...payload, sdp: payload?.sdp ? preferHighQualityStereoOpus(payload.sdp) : payload?.sdp }
+          : payload;
         await pc.setRemoteDescription(new RTCSessionDescription(tunedAnswer));
-        await applyHighBitrateAudioSender(pc);
+        if (sig.channel === 'screen') {
+          await applyHighBitrateAudioSender(pc);
+        }
       } else if (sig.signalType === 'ice' && payload) {
         try { await pc.addIceCandidate(new RTCIceCandidate(payload)); } catch { /* ignore late ICE */ }
       }
@@ -406,12 +411,110 @@ export default function App() {
       if (e.candidate) void conn.invoke('SendRtcSignal', peerId, 'ice', JSON.stringify(e.candidate), channel);
     };
     pc.ontrack = (e) => {
-      const [stream] = e.streams;
-      if (!stream) return;
-      if (channel === 'screen') setRemoteScreenStream(stream);
-      else setRemoteCamStreams((prev) => ({ ...prev, [peerId]: stream }));
+      const incomingTrack = e.track;
+      if (channel === 'screen') {
+        const [stream] = e.streams;
+        if (stream) setRemoteScreenStream(stream);
+        else {
+          setRemoteScreenStream((prev) => {
+            const tracks = prev ? prev.getTracks().filter((t) => t.id !== incomingTrack.id && t.readyState === 'live') : [];
+            return new MediaStream([...tracks, incomingTrack]);
+          });
+        }
+        return;
+      }
+
+      // Keep remote call tracks cleanly merged per peer without duplicate track IDs
+      const syncRemoteTrack = () => {
+        setRemoteCamStreams((prev) => {
+          const existing = prev[peerId];
+          const liveTracks = existing
+            ? existing.getTracks().filter((t) => t.id !== incomingTrack.id && t.readyState === 'live')
+            : [];
+          if (incomingTrack.readyState === 'live') {
+            liveTracks.push(incomingTrack);
+          }
+          if (liveTracks.length === 0) {
+            const copy = { ...prev };
+            delete copy[peerId];
+            return copy;
+          }
+          return { ...prev, [peerId]: new MediaStream(liveTracks) };
+        });
+      };
+
+      incomingTrack.onended = syncRemoteTrack;
+      incomingTrack.onmute = syncRemoteTrack;
+      incomingTrack.onunmute = syncRemoteTrack;
+      syncRemoteTrack();
     };
     return pc;
+  }
+
+  function attachActiveLocalCallTracks(pc: RTCPeerConnection) {
+    const localTracks = [
+      ...(localMicRef.current?.getAudioTracks() ?? []),
+      ...(localCamRef.current?.getVideoTracks() ?? []),
+    ].filter((t) => t.readyState === 'live');
+
+    for (const track of localTracks) {
+      if (!pc.getSenders().some((s) => s.track === track)) {
+        const sourceStream = track.kind === 'audio' ? localMicRef.current! : localCamRef.current!;
+        pc.addTrack(track, sourceStream);
+      }
+    }
+  }
+
+  async function syncCallPeerOffer(conn: HubConnection, peerId: string) {
+    let pc = callPeersRef.current.get(peerId);
+    if (!pc) {
+      pc = buildPeerConnection(conn, peerId, 'call');
+      callPeersRef.current.set(peerId, pc);
+    }
+    attachActiveLocalCallTracks(pc);
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    await conn.invoke('SendRtcSignal', peerId, 'offer', JSON.stringify(offer), 'call');
+  }
+
+  function releaseLocalCallKind(kind: 'mic' | 'cam') {
+    const targetRef = kind === 'mic' ? localMicRef : localCamRef;
+    const trackKind = kind === 'mic' ? 'audio' : 'video';
+    const current = targetRef.current;
+
+    if (current) {
+      current.getTracks().forEach((t) => t.stop());
+    }
+    targetRef.current = null;
+    if (kind === 'mic') {
+      setLocalMicStream(null);
+      setMicEnabled(false);
+    } else {
+      setLocalCamStream(null);
+      setCamEnabled(false);
+    }
+
+    const activeHub = hubRef.current;
+    callPeersRef.current.forEach((pc, peerId) => {
+      let removed = false;
+      for (const sender of pc.getSenders()) {
+        if (sender.track?.kind === trackKind) {
+          try {
+            pc.removeTrack(sender);
+            removed = true;
+          } catch {
+            // Ignore closed peer connection
+          }
+        }
+      }
+      if (removed && activeHub) {
+        // Renegotiate so the remote peer drops the stopped track cleanly
+        void pc.createOffer()
+          .then((offer) => pc.setLocalDescription(offer).then(() => offer))
+          .then((offer) => activeHub.invoke('SendRtcSignal', peerId, 'offer', JSON.stringify(offer), 'call'))
+          .catch(() => { /* peer may already be closing */ });
+      }
+    });
   }
 
   async function createAndSendOffer(conn: HubConnection, peerId: string, stream: MediaStream, channel: 'screen' | 'call') {
@@ -421,12 +524,13 @@ export default function App() {
     map.set(peerId, pc);
     stream.getTracks().forEach((track) => pc.addTrack(track, stream));
     const offer = await pc.createOffer();
-    const tunedOffer: RTCSessionDescriptionInit = {
-      type: offer.type,
-      sdp: offer.sdp ? preferHighQualityStereoOpus(offer.sdp) : offer.sdp,
-    };
+    const tunedOffer: RTCSessionDescriptionInit = channel === 'screen'
+      ? { type: offer.type, sdp: offer.sdp ? preferHighQualityStereoOpus(offer.sdp) : offer.sdp }
+      : { type: offer.type, sdp: offer.sdp };
     await pc.setLocalDescription(tunedOffer);
-    await applyHighBitrateAudioSender(pc);
+    if (channel === 'screen') {
+      await applyHighBitrateAudioSender(pc);
+    }
     await conn.invoke('SendRtcSignal', peerId, 'offer', JSON.stringify(tunedOffer), channel);
   }
 
@@ -462,42 +566,68 @@ export default function App() {
 
   async function toggleCameraOrMic(kind: 'cam' | 'mic') {
     if (!hubRef.current || !me || !capabilities.canUserMedia) return;
-    if (kind === 'mic' && me.isMutedByHost && !me.canUnmute) {
-      showToast('The host has muted your microphone.');
-      return;
-    }
-    let stream = localCamRef.current;
-    if (!stream) {
-      try {
-        stream = await navigator.mediaDevices.getUserMedia({
-          audio: RAW_STEREO_AUDIO_CONSTRAINTS,
-          video: { width: { ideal: capabilities.isLowEndDevice ? 320 : 480 }, height: { ideal: capabilities.isLowEndDevice ? 240 : 360 } },
-        });
-        applyRawMusicTrackHints(stream);
-        setLocalCamStream(stream);
-        setCamEnabled(kind === 'cam');
-        setMicEnabled(kind === 'mic');
-        stream.getVideoTracks().forEach((t) => { t.enabled = kind === 'cam'; });
-        stream.getAudioTracks().forEach((t) => { t.enabled = kind === 'mic'; });
-        for (const p of participantsRef.current) {
-          if (p.participantId !== me.participantId) {
-            await createAndSendOffer(hubRef.current, p.participantId, stream, 'call');
-          }
-        }
-        return;
-      } catch {
-        showToast('Camera or microphone permission denied.');
+
+    if (kind === 'mic') {
+      if (me.isMutedByHost && !me.canUnmute) {
+        showToast('The host has muted your microphone.');
         return;
       }
+      if (localMicRef.current) {
+        releaseLocalCallKind('mic');
+        return;
+      }
+      try {
+        // Request ONLY microphone access with echo cancellation enabled
+        const micStream = await navigator.mediaDevices.getUserMedia({
+          audio: MIC_VOICE_AUDIO_CONSTRAINTS,
+          video: false,
+        });
+        applyVoiceMicTrackHints(micStream);
+        localMicRef.current = micStream;
+        setLocalMicStream(micStream);
+        setMicEnabled(true);
+
+        micStream.getAudioTracks()[0]?.addEventListener('ended', () => {
+          releaseLocalCallKind('mic');
+        });
+
+        for (const p of participantsRef.current) {
+          if (p.participantId !== me.participantId) {
+            await syncCallPeerOffer(hubRef.current, p.participantId);
+          }
+        }
+      } catch {
+        showToast('Microphone permission denied or unavailable.');
+      }
+      return;
     }
-    if (kind === 'cam') {
-      const next = !camEnabled;
-      stream.getVideoTracks().forEach((t) => { t.enabled = next; });
-      setCamEnabled(next);
-    } else {
-      const next = !micEnabled;
-      stream.getAudioTracks().forEach((t) => { t.enabled = next; });
-      setMicEnabled(next);
+
+    // Camera toggle — completely independent from microphone
+    if (localCamRef.current) {
+      releaseLocalCallKind('cam');
+      return;
+    }
+    try {
+      // Request ONLY camera access — never prompts for microphone
+      const camStream = await navigator.mediaDevices.getUserMedia({
+        video: { width: { ideal: capabilities.isLowEndDevice ? 320 : 480 }, height: { ideal: capabilities.isLowEndDevice ? 240 : 360 } },
+        audio: false,
+      });
+      localCamRef.current = camStream;
+      setLocalCamStream(camStream);
+      setCamEnabled(true);
+
+      camStream.getVideoTracks()[0]?.addEventListener('ended', () => {
+        releaseLocalCallKind('cam');
+      });
+
+      for (const p of participantsRef.current) {
+        if (p.participantId !== me.participantId) {
+          await syncCallPeerOffer(hubRef.current, p.participantId);
+        }
+      }
+    } catch {
+      showToast('Camera permission denied or unavailable.');
     }
   }
 
@@ -617,6 +747,7 @@ export default function App() {
         participants={participants}
         myParticipant={me}
         localCamStream={localCamStream}
+        localMicStream={localMicStream}
         remoteCamStreams={remoteCamStreams}
         camEnabled={camEnabled}
         micEnabled={micEnabled}

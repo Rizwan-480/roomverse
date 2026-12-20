@@ -1,12 +1,19 @@
 /**
- * High-fidelity WebRTC audio utilities for Roomverse.
+ * WebRTC audio utilities for Roomverse.
  *
- * Keeps tab/system audio and microphone audio as separate WebRTC peer
- * connection channels (`screen` and `call`), with ALL voice-oriented DSP
- * disabled (echo cancellation, noise suppression, AGC, voice isolation),
- * stereo 48 kHz Opus SDP negotiation, DTX disabled, and high bitrate.
+ * Strictly separates TWO independent audio profiles:
+ * 1. Shared screen/tab/system audio (`channel === 'screen'`):
+ *    - Raw unprocessed stereo 48 kHz (`echoCancellation: false`,
+ *      `noiseSuppression: false`, `autoGainControl: false`,
+ *      `voiceIsolation: false`), `contentHint = 'music'`, high-bitrate
+ *      stereo Opus SDP (510 kbps, CBR, DTX disabled).
+ * 2. Microphone voice audio (`channel === 'call'`):
+ *    - Echo cancellation, noise suppression, auto gain control, and
+ *      voice isolation ENABLED to prevent shared tab/speaker audio and
+ *      device sounds from feeding back into the room as echoes.
+ *    - `contentHint = 'speech'`. Never touched by the screen music SDP tuner.
  *
- * Never modifies video constraints, video codecs, or video senders.
+ * Video constraints, video codecs, and video senders are never modified.
  */
 
 export const HIGH_QUALITY_AUDIO_BITRATE = 510_000; // Opus stereo ceiling (510 kbps)
@@ -22,8 +29,9 @@ type ExtendedAudioConstraints = MediaTrackConstraints & {
 };
 
 /**
- * Unprocessed stereo 48 kHz audio constraints for BOTH screen/tab audio
- * and microphone audio. Disables browser voice filtering and isolation.
+ * Unprocessed stereo 48 kHz audio constraints strictly for screen/tab/system audio.
+ * Disables all browser voice filtering, isolation, and echo cancellation so
+ * music, instruments, bass, and dialogue are preserved faithfully.
  */
 export const RAW_STEREO_AUDIO_CONSTRAINTS: ExtendedAudioConstraints = {
   echoCancellation: false,
@@ -42,9 +50,26 @@ export const RAW_STEREO_AUDIO_CONSTRAINTS: ExtendedAudioConstraints = {
 };
 
 /**
- * Best-effort reinforcement on captured audio tracks: marks contentHint as
- * 'music' so encoders preserve full-band instruments, bass, and stereo field,
- * and reapplies raw constraints where the browser supports them.
+ * Voice-safe audio constraints strictly for microphone tracks.
+ * Enables echo cancellation, noise suppression, AGC, and voice isolation so
+ * shared tab audio / speakers / room noise do not leak back into calls.
+ */
+export const MIC_VOICE_AUDIO_CONSTRAINTS: ExtendedAudioConstraints = {
+  echoCancellation: true,
+  noiseSuppression: true,
+  autoGainControl: true,
+  voiceIsolation: true,
+  channelCount: { ideal: 1 },
+  sampleRate: { ideal: 48000 },
+  googEchoCancellation: true,
+  googAutoGainControl: true,
+  googNoiseSuppression: true,
+  googHighpassFilter: true,
+};
+
+/**
+ * Marks captured screen/tab audio tracks as 'music' and reapplies raw stereo
+ * constraints (best-effort) so encoders preserve original stereo quality.
  */
 export function applyRawMusicTrackHints(stream: MediaStream): void {
   for (const track of stream.getAudioTracks()) {
@@ -62,9 +87,27 @@ export function applyRawMusicTrackHints(stream: MediaStream): void {
 }
 
 /**
- * Updates an SDP offer or answer to negotiate high-bitrate, full-band,
- * stereo Opus audio with DTX disabled so music, instruments, bass, and
- * dialogue are never downmixed to mono or aggressively compressed.
+ * Marks captured microphone tracks as 'speech' and reinforces echo cancellation
+ * & noise suppression constraints (best-effort).
+ */
+export function applyVoiceMicTrackHints(stream: MediaStream): void {
+  for (const track of stream.getAudioTracks()) {
+    try {
+      if ('contentHint' in track) {
+        track.contentHint = 'speech';
+      }
+    } catch {
+      // Ignore if unsupported.
+    }
+    void track.applyConstraints(MIC_VOICE_AUDIO_CONSTRAINTS).catch(() => {
+      // Ignore unsupported advanced constraints.
+    });
+  }
+}
+
+/**
+ * Updates an SDP offer or answer for the `screen` channel ONLY to negotiate
+ * high-bitrate, full-band, stereo Opus audio with DTX disabled.
  *
  * Leaves all video SDP lines completely untouched.
  */
@@ -74,7 +117,6 @@ export function preferHighQualityStereoOpus(sdp: string): string {
   const eol = sdp.includes('\r\n') ? '\r\n' : '\n';
   const lines = sdp.split(eol);
 
-  // Locate Opus payload type (e.g. a=rtpmap:111 opus/48000/2)
   let opusPayloadType: string | null = null;
   for (const line of lines) {
     const match = line.match(/^a=rtpmap:(\d+)\s+opus\/48000\/2/i);
@@ -125,7 +167,6 @@ export function preferHighQualityStereoOpus(sdp: string): string {
     return `${fmtpPrefix}${serialized}`;
   });
 
-  // If no fmtp line existed for Opus yet, insert one right after its rtpmap line.
   if (!updatedFmtp) {
     const rtpmapPrefix = `a=rtpmap:${opusPayloadType} `;
     const idx = out.findIndex((l) => l.startsWith(rtpmapPrefix));
@@ -141,8 +182,8 @@ export function preferHighQualityStereoOpus(sdp: string): string {
 }
 
 /**
- * Raises the maximum audio sender bitrate on an RTCPeerConnection without
- * modifying any video sender parameters.
+ * Raises the maximum audio sender bitrate on a `screen` RTCPeerConnection
+ * without modifying any video sender parameters.
  */
 export async function applyHighBitrateAudioSender(pc: RTCPeerConnection): Promise<void> {
   for (const sender of pc.getSenders()) {

@@ -28,6 +28,7 @@ export interface CallTileItem {
   avatarColor: string;
   avatarIcon: string;
   stream: MediaStream | null;
+  audioStream?: MediaStream | null;
   isLocal: boolean;
   isHost: boolean;
   isMutedByHost: boolean;
@@ -41,9 +42,10 @@ function useActiveSpeaker(tiles: CallTileItem[]): string | null {
   const [speakerId, setSpeakerId] = useState<string | null>(null);
 
   useEffect(() => {
-    const withAudio = tiles.filter(
-      (t) => t.stream && t.stream.getAudioTracks().some((tr) => tr.enabled && tr.readyState === 'live')
-    );
+    const withAudio = tiles.filter((t) => {
+      const audioSrc = t.audioStream ?? t.stream;
+      return Boolean(audioSrc && audioSrc.getAudioTracks().some((tr) => tr.enabled && tr.readyState === 'live'));
+    });
     if (withAudio.length === 0) {
       setSpeakerId(null);
       return;
@@ -62,7 +64,10 @@ function useActiveSpeaker(tiles: CallTileItem[]): string | null {
     const analysers: { id: string; analyser: AnalyserNode; data: Uint8Array<ArrayBuffer> }[] = [];
     for (const tile of withAudio) {
       try {
-        const source = ctx.createMediaStreamSource(tile.stream!);
+        const audioSrc = tile.audioStream ?? tile.stream!;
+        const audioTracks = audioSrc.getAudioTracks().filter((tr) => tr.readyState === 'live');
+        if (audioTracks.length === 0) continue;
+        const source = ctx.createMediaStreamSource(new MediaStream(audioTracks));
         const analyser = ctx.createAnalyser();
         analyser.fftSize = 256;
         source.connect(analyser);
@@ -92,7 +97,10 @@ function useActiveSpeaker(tiles: CallTileItem[]): string | null {
       window.clearInterval(interval);
       if (ctx) void ctx.close().catch(() => { /* noop */ });
     };
-  }, [tiles.map((t) => `${t.participantId}:${Boolean(t.stream)}:${t.stream?.getAudioTracks().some((tr) => tr.enabled)}`).join('|')]);
+  }, [tiles.map((t) => {
+    const a = t.audioStream ?? t.stream;
+    return `${t.participantId}:${Boolean(a)}:${a?.getAudioTracks().map((tr) => `${tr.id}:${tr.enabled}:${tr.readyState}`).join(',') ?? ''}`;
+  }).join('|')]);
 
   return speakerId;
 }
@@ -124,18 +132,21 @@ function VideoTile({
   );
 
   useEffect(() => {
-    if (videoRef.current) {
-      videoRef.current.srcObject = tile.stream;
-    }
+    if (!videoRef.current) return;
+    const videoTracks = tile.stream?.getVideoTracks().filter((tr) => tr.readyState === 'live') ?? [];
+    videoRef.current.srcObject = videoTracks.length > 0 ? new MediaStream(videoTracks) : null;
   }, [tile.stream, hasLiveVideo]);
 
-  // Dedicated <audio> element for remote microphone tracks so call audio
-  // plays cleanly even when the remote camera is off, with independent volume.
+  // Dedicated audio-only <audio> element for remote microphone tracks so call
+  // audio never duplicates with video playback and never plays back locally.
   useEffect(() => {
     if (tile.isLocal || !audioRef.current) return;
-    audioRef.current.srcObject = tile.stream;
+    const audioSource = tile.audioStream ?? tile.stream;
+    const audioTracks = audioSource?.getAudioTracks().filter((tr) => tr.readyState === 'live') ?? [];
+    audioRef.current.srcObject = audioTracks.length > 0 ? new MediaStream(audioTracks) : null;
+    audioRef.current.muted = callMuted || callVolume === 0;
     audioRef.current.volume = callMuted ? 0 : callVolume;
-  }, [tile.isLocal, tile.stream, callVolume, callMuted]);
+  }, [tile.isLocal, tile.stream, tile.audioStream, callVolume, callMuted]);
 
   function handleTileFullscreen() {
     if (!tileRef.current || !canFullscreen) return;
@@ -227,6 +238,7 @@ export function VideoCallDock({
   participants,
   myParticipant,
   localCamStream,
+  localMicStream,
   remoteCamStreams,
   camEnabled,
   micEnabled,
@@ -238,6 +250,7 @@ export function VideoCallDock({
   participants: Participant[];
   myParticipant: Participant;
   localCamStream: MediaStream | null;
+  localMicStream?: MediaStream | null;
   remoteCamStreams: Record<string, MediaStream>;
   camEnabled: boolean;
   micEnabled: boolean;
@@ -264,6 +277,7 @@ export function VideoCallDock({
       avatarColor: myParticipant.avatarColor,
       avatarIcon: myParticipant.avatarEmoji,
       stream: localCamStream,
+      audioStream: localMicStream ?? null,
       isLocal: true,
       isHost: myParticipant.isHost,
       isMutedByHost: myParticipant.isMutedByHost,
@@ -276,13 +290,15 @@ export function VideoCallDock({
         avatarColor: p.avatarColor,
         avatarIcon: p.avatarEmoji,
         stream: remoteCamStreams[p.participantId] ?? null,
+        audioStream: remoteCamStreams[p.participantId] ?? null,
         isLocal: false,
         isHost: p.isHost,
         isMutedByHost: p.isMutedByHost,
       })),
   ];
 
-  const activeCallStreamsCount = (localCamStream ? 1 : 0) + Object.keys(remoteCamStreams).length;
+  const activeCallStreamsCount =
+    (localCamStream ? 1 : 0) + (localMicStream ? 1 : 0) + Object.keys(remoteCamStreams).length;
   const activeSpeakerId = useActiveSpeaker(tiles);
   const spotlightId = pinnedId ?? activeSpeakerId ?? tiles[0]?.participantId ?? null;
   const spotlightTile = tiles.find((t) => t.participantId === spotlightId) ?? tiles[0];
