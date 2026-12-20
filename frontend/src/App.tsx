@@ -36,6 +36,12 @@ import { TheatreView } from './components/TheatreView';
 import { VideoCallDock } from './components/VideoCallDock';
 import { WhiteboardPanel } from './components/WhiteboardPanel';
 import { detectDeviceCapabilities } from './utils/capabilities';
+import {
+  RAW_STEREO_AUDIO_CONSTRAINTS,
+  applyHighBitrateAudioSender,
+  applyRawMusicTrackHints,
+  preferHighQualityStereoOpus,
+} from './utils/webrtcAudio';
 import type {
   ChatMessage,
   DrawStroke,
@@ -354,17 +360,31 @@ export default function App() {
 
       const payload = JSON.parse(sig.payloadJson);
       if (sig.signalType === 'offer') {
-        await pc.setRemoteDescription(new RTCSessionDescription(payload));
+        const tunedOffer: RTCSessionDescriptionInit = {
+          ...payload,
+          sdp: payload?.sdp ? preferHighQualityStereoOpus(payload.sdp) : payload?.sdp,
+        };
+        await pc.setRemoteDescription(new RTCSessionDescription(tunedOffer));
         if (sig.channel === 'call' && localCamRef.current) {
           localCamRef.current.getTracks().forEach((track) => {
             if (!pc!.getSenders().some((s) => s.track === track)) pc!.addTrack(track, localCamRef.current!);
           });
         }
         const answer = await pc.createAnswer();
-        await pc.setLocalDescription(answer);
-        await conn.invoke('SendRtcSignal', sig.fromParticipantId, 'answer', JSON.stringify(answer), sig.channel);
+        const tunedAnswer: RTCSessionDescriptionInit = {
+          type: answer.type,
+          sdp: answer.sdp ? preferHighQualityStereoOpus(answer.sdp) : answer.sdp,
+        };
+        await pc.setLocalDescription(tunedAnswer);
+        await applyHighBitrateAudioSender(pc);
+        await conn.invoke('SendRtcSignal', sig.fromParticipantId, 'answer', JSON.stringify(tunedAnswer), sig.channel);
       } else if (sig.signalType === 'answer') {
-        await pc.setRemoteDescription(new RTCSessionDescription(payload));
+        const tunedAnswer: RTCSessionDescriptionInit = {
+          ...payload,
+          sdp: payload?.sdp ? preferHighQualityStereoOpus(payload.sdp) : payload?.sdp,
+        };
+        await pc.setRemoteDescription(new RTCSessionDescription(tunedAnswer));
+        await applyHighBitrateAudioSender(pc);
       } else if (sig.signalType === 'ice' && payload) {
         try { await pc.addIceCandidate(new RTCIceCandidate(payload)); } catch { /* ignore late ICE */ }
       }
@@ -401,8 +421,13 @@ export default function App() {
     map.set(peerId, pc);
     stream.getTracks().forEach((track) => pc.addTrack(track, stream));
     const offer = await pc.createOffer();
-    await pc.setLocalDescription(offer);
-    await conn.invoke('SendRtcSignal', peerId, 'offer', JSON.stringify(offer), channel);
+    const tunedOffer: RTCSessionDescriptionInit = {
+      type: offer.type,
+      sdp: offer.sdp ? preferHighQualityStereoOpus(offer.sdp) : offer.sdp,
+    };
+    await pc.setLocalDescription(tunedOffer);
+    await applyHighBitrateAudioSender(pc);
+    await conn.invoke('SendRtcSignal', peerId, 'offer', JSON.stringify(tunedOffer), channel);
   }
 
   async function startScreenShare() {
@@ -411,8 +436,9 @@ export default function App() {
       const heightMap = { '1080p': 1080, '720p': 720, '480p': 480 };
       const stream = await navigator.mediaDevices.getDisplayMedia({
         video: { height: { ideal: heightMap[qualityPreset] }, frameRate: { ideal: capabilities.isLowEndDevice ? 24 : 30 } },
-        audio: true,
+        audio: RAW_STEREO_AUDIO_CONSTRAINTS,
       });
+      applyRawMusicTrackHints(stream);
       setLocalScreenStream(stream);
       stream.getVideoTracks()[0]?.addEventListener('ended', () => void stopScreenShare());
       await hubRef.current.invoke('StartScreenShare');
@@ -444,9 +470,10 @@ export default function App() {
     if (!stream) {
       try {
         stream = await navigator.mediaDevices.getUserMedia({
-          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+          audio: RAW_STEREO_AUDIO_CONSTRAINTS,
           video: { width: { ideal: capabilities.isLowEndDevice ? 320 : 480 }, height: { ideal: capabilities.isLowEndDevice ? 240 : 360 } },
         });
+        applyRawMusicTrackHints(stream);
         setLocalCamStream(stream);
         setCamEnabled(kind === 'cam');
         setMicEnabled(kind === 'mic');

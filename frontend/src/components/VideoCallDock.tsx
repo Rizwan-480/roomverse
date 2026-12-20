@@ -11,6 +11,8 @@ import {
   PinOff,
   Video,
   VideoOff,
+  Volume2,
+  VolumeX,
   Users,
   Expand,
   Shrink,
@@ -100,6 +102,8 @@ function VideoTile({
   isSpeaking,
   isPinned,
   isSpotlight,
+  callVolume,
+  callMuted,
   onTogglePin,
   canFullscreen,
 }: {
@@ -107,10 +111,13 @@ function VideoTile({
   isSpeaking: boolean;
   isPinned: boolean;
   isSpotlight?: boolean;
+  callVolume: number;
+  callMuted: boolean;
   onTogglePin: () => void;
   canFullscreen: boolean;
 }) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
   const tileRef = useRef<HTMLDivElement | null>(null);
   const hasLiveVideo = Boolean(
     tile.stream && tile.stream.getVideoTracks().some((tr) => tr.enabled && tr.readyState === 'live')
@@ -120,7 +127,15 @@ function VideoTile({
     if (videoRef.current) {
       videoRef.current.srcObject = tile.stream;
     }
-  }, [tile.stream]);
+  }, [tile.stream, hasLiveVideo]);
+
+  // Dedicated <audio> element for remote microphone tracks so call audio
+  // plays cleanly even when the remote camera is off, with independent volume.
+  useEffect(() => {
+    if (tile.isLocal || !audioRef.current) return;
+    audioRef.current.srcObject = tile.stream;
+    audioRef.current.volume = callMuted ? 0 : callVolume;
+  }, [tile.isLocal, tile.stream, callVolume, callMuted]);
 
   function handleTileFullscreen() {
     if (!tileRef.current || !canFullscreen) return;
@@ -136,12 +151,15 @@ function VideoTile({
       ref={tileRef}
       className={`video-tile ${isSpeaking ? 'video-tile-speaking' : ''} ${isSpotlight ? 'video-tile-spotlight' : ''}`}
     >
+      {!tile.isLocal && (
+        <audio ref={audioRef} autoPlay playsInline />
+      )}
       {hasLiveVideo ? (
         <video
           ref={videoRef}
           autoPlay
           playsInline
-          muted={tile.isLocal}
+          muted
           className="video-tile-media"
         />
       ) : (
@@ -233,6 +251,8 @@ export function VideoCallDock({
   const [floating, setFloating] = useState(false);
   const [viewMode, setViewMode] = useState<'grid' | 'speaker'>('grid');
   const [pinnedId, setPinnedId] = useState<string | null>(null);
+  const [callVolume, setCallVolume] = useState(1);
+  const [callMuted, setCallMuted] = useState(false);
   const [pos, setPos] = useState({ x: 24, y: 84 });
   const dragRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
   const dockRef = useRef<HTMLDivElement | null>(null);
@@ -345,6 +365,30 @@ export function VideoCallDock({
               >
                 {camEnabled ? <Video size={13} /> : <VideoOff size={13} />}
               </button>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => setCallMuted((m) => !m)}
+                title={callMuted ? 'Unmute call audio' : 'Mute call audio'}
+                aria-label={callMuted ? 'Unmute call audio' : 'Mute call audio'}
+                style={{ padding: '4px 8px', minHeight: 28 }}
+              >
+                {callMuted || callVolume === 0 ? <VolumeX size={13} /> : <Volume2 size={13} />}
+              </button>
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.05}
+                value={callMuted ? 0 : callVolume}
+                onChange={(e) => {
+                  setCallVolume(Number(e.target.value));
+                  setCallMuted(false);
+                }}
+                aria-label="Microphone call volume"
+                title="Microphone call volume"
+                style={{ width: 64 }}
+              />
             </>
           )}
           {!collapsed && (
@@ -422,6 +466,8 @@ export function VideoCallDock({
                   isSpeaking={activeSpeakerId === spotlightTile.participantId}
                   isPinned={pinnedId === spotlightTile.participantId}
                   isSpotlight
+                  callVolume={callVolume}
+                  callMuted={callMuted}
                   canFullscreen={canFullscreen}
                   onTogglePin={() =>
                     setPinnedId((cur) => (cur === spotlightTile.participantId ? null : spotlightTile.participantId))
@@ -438,6 +484,8 @@ export function VideoCallDock({
                         tile={tile}
                         isSpeaking={activeSpeakerId === tile.participantId}
                         isPinned={pinnedId === tile.participantId}
+                        callVolume={callVolume}
+                        callMuted={callMuted}
                         canFullscreen={canFullscreen}
                         onTogglePin={() => setPinnedId(tile.participantId)}
                       />
@@ -453,6 +501,8 @@ export function VideoCallDock({
                   tile={tile}
                   isSpeaking={activeSpeakerId === tile.participantId}
                   isPinned={pinnedId === tile.participantId}
+                  callVolume={callVolume}
+                  callMuted={callMuted}
                   canFullscreen={canFullscreen}
                   onTogglePin={() =>
                     setPinnedId((cur) => (cur === tile.participantId ? null : tile.participantId))
